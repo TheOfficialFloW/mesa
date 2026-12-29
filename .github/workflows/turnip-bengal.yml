@@ -1,0 +1,278 @@
+name: Build Turnip Bengal
+
+on:
+  push:
+    branches:
+      - bengal
+  pull_request:
+    branches:
+      - bengal
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ANDROID_API: "33"
+  NDK_RELEASE: "r29"
+  MIN_MESON_VERSION: "1.7.0"
+  SONAME: "libvulkan_freedreno.so"
+  ZIP_PREFIX: "turnip-adreno610-bengal"
+  PACKAGE_VERSION: "1"
+
+jobs:
+  build:
+    name: Build Turnip Adreno 610 (Bengal)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install host build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bison \
+            flex \
+            glslang-tools \
+            ninja-build \
+            pkg-config \
+            python3-venv
+
+          venv_dir="${RUNNER_TEMP}/turnip-venv"
+          python3 -m venv "${venv_dir}"
+          "${venv_dir}/bin/python3" -m pip install --disable-pip-version-check \
+            "meson>=${MIN_MESON_VERSION}" mako pyyaml packaging
+          echo "${venv_dir}/bin" >> "${GITHUB_PATH}"
+
+      - name: Locate Android NDK r29
+        run: |
+          set -euo pipefail
+          ndk_bin_rel="toolchains/llvm/prebuilt/linux-x86_64/bin"
+          compiler_name="aarch64-linux-android${ANDROID_API}-clang"
+          ndk_root=""
+
+          for sdk_dir in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "/usr/local/lib/android/sdk"; do
+            [[ -n "${sdk_dir}" && -d "${sdk_dir}/ndk" ]] || continue
+            while IFS= read -r candidate; do
+              if [[ -x "${candidate}/${ndk_bin_rel}/${compiler_name}" ]]; then
+                ndk_root="${candidate}"
+                break 2
+              fi
+            done < <(compgen -G "${sdk_dir}/ndk/29.*" 2>/dev/null | sort -Vr || true)
+          done
+
+          if [[ -z "${ndk_root}" ]]; then
+            echo "[*] Preinstalled NDK ${NDK_RELEASE} not found; downloading..."
+            archive_path="${RUNNER_TEMP}/android-ndk-${NDK_RELEASE}-linux.zip"
+            extract_dir="${RUNNER_TEMP}/ndk"
+            curl -fL --retry 3 -o "${archive_path}" \
+              "https://dl.google.com/android/repository/android-ndk-${NDK_RELEASE}-linux.zip"
+            mkdir -p "${extract_dir}"
+            unzip -q "${archive_path}" -d "${extract_dir}"
+            rm -f "${archive_path}"
+            ndk_root="${extract_dir}/android-ndk-${NDK_RELEASE}"
+          fi
+
+          ndk_root="$(cd "${ndk_root}" && pwd)"
+          ndk_bin="${ndk_root}/${ndk_bin_rel}"
+          for tool_path in \
+            "${ndk_bin}/${compiler_name}" \
+            "${ndk_bin}/${compiler_name}++" \
+            "${ndk_bin}/llvm-ar" \
+            "${ndk_bin}/llvm-strip" \
+            "${ndk_bin}/llvm-nm" \
+            "${ndk_bin}/llvm-objcopy" \
+            "${ndk_bin}/llvm-readelf"; do
+            [[ -x "${tool_path}" ]] || {
+              echo "[-] Missing NDK tool: ${tool_path}" >&2
+              exit 1
+            }
+          done
+
+          echo "[+] Using Android NDK: ${ndk_root}"
+          "${ndk_bin}/${compiler_name}" --version | head -n 1
+          echo "NDK_ROOT=${ndk_root}" >> "${GITHUB_ENV}"
+          echo "NDK_BIN=${ndk_bin}" >> "${GITHUB_ENV}"
+
+      - name: Configure and build Turnip
+        run: |
+          set -euo pipefail
+          source_dir="${PWD}"
+          build_dir="${RUNNER_TEMP}/turnip-build"
+          empty_pc_dir="${RUNNER_TEMP}/empty-pc"
+          cross_file="${RUNNER_TEMP}/android-aarch64-bengal.ini"
+          pkg_config_bin="$(command -v pkg-config)"
+
+          for value in "${source_dir}" "${build_dir}" "${NDK_ROOT}" "${empty_pc_dir}" "${pkg_config_bin}"; do
+            if [[ "${value}" == *"'"* ]]; then
+              echo "[-] Path must not contain single quotes: ${value}" >&2
+              exit 1
+            fi
+          done
+
+          mkdir -p "${empty_pc_dir}"
+          android_cc="${NDK_BIN}/aarch64-linux-android${ANDROID_API}-clang"
+          android_cxx="${android_cc}++"
+
+          prefix_maps="'-ffile-prefix-map=${source_dir}=mesa', '-ffile-prefix-map=${build_dir}=build', '-ffile-prefix-map=${NDK_ROOT}=ndk'"
+          opt_cflags="'-O3', '-march=armv8-a+crc+crypto', '-mtune=cortex-a73', '-fno-plt', '-fomit-frame-pointer'"
+          cpp_extra="'-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables'"
+          opt_ldflags="'-Wl,-z,max-page-size=16384', '-Wl,-O2', '-Wl,--icf=safe'"
+
+          cat > "${cross_file}" <<EOF
+          [binaries]
+          ar = '${NDK_BIN}/llvm-ar'
+          c = ['${android_cc}']
+          cpp = ['${android_cxx}']
+          c_ld = 'lld'
+          cpp_ld = 'lld'
+          strip = '${NDK_BIN}/llvm-strip'
+          nm = '${NDK_BIN}/llvm-nm'
+          objcopy = '${NDK_BIN}/llvm-objcopy'
+          pkg-config = ['env', 'PKG_CONFIG_LIBDIR=${empty_pc_dir}', '${pkg_config_bin}']
+
+          [built-in options]
+          c_args = [${prefix_maps}, ${opt_cflags}]
+          cpp_args = [${prefix_maps}, ${cpp_extra}, ${opt_cflags}]
+          c_link_args = [${opt_ldflags}]
+          cpp_link_args = ['-static-libstdc++', ${opt_ldflags}]
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'armv8'
+          endian = 'little'
+          EOF
+
+          echo "[*] Configuring Mesa Turnip..."
+          meson setup "${build_dir}" "${source_dir}" \
+            --cross-file "${cross_file}" \
+            -Dbuildtype=release \
+            -Db_ndebug=true \
+            -Db_lto=true \
+            -Dallow-broken-lto=true \
+            -Dplatforms=android \
+            -Dplatform-sdk-version="${ANDROID_API}" \
+            -Dandroid-stub=true \
+            -Dandroid-strict=true \
+            -Dandroid-libbacktrace=disabled \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=freedreno \
+            -Dvulkan-beta=true \
+            -Dfreedreno-kmds=kgsl \
+            -Dvideo-codecs= \
+            -Degl=disabled \
+            -Dglx=disabled \
+            -Dgles1=disabled \
+            -Dgles2=disabled \
+            -Dopengl=false \
+            -Dllvm=disabled \
+            -Dzstd=disabled \
+            -Dexpat=disabled \
+            -Dshader-cache=enabled
+
+          echo "[*] Cross-compiling ${SONAME}..."
+          ninja -C "${build_dir}" "src/freedreno/vulkan/${SONAME}"
+
+      - name: Strip, verify, and package zip
+        id: package
+        run: |
+          set -euo pipefail
+          built_so="${RUNNER_TEMP}/turnip-build/src/freedreno/vulkan/${SONAME}"
+          out_dir="${RUNNER_TEMP}/turnip-out"
+          stripped_so="${out_dir}/${SONAME}"
+          mkdir -p "${out_dir}"
+
+          "${NDK_BIN}/llvm-strip" --strip-unneeded -o "${stripped_so}" "${built_so}"
+
+          dyn_info="$("${NDK_BIN}/llvm-readelf" -d "${stripped_so}")"
+          if ! grep -Fq "Library soname: [${SONAME}]" <<< "${dyn_info}"; then
+            echo "[-] Unexpected DT_SONAME on ${stripped_so}" >&2
+            exit 1
+          fi
+          if ! "${NDK_BIN}/llvm-nm" -D --defined-only "${stripped_so}" \
+            | grep -Eq '[[:space:]]HMI$'; then
+            echo "[-] Built Turnip HAL does not export HMI" >&2
+            exit 1
+          fi
+
+          load_aligns="$("${NDK_BIN}/llvm-readelf" -lW "${stripped_so}" \
+            | awk '$1 == "LOAD" { print $NF }')"
+          [[ -n "${load_aligns}" ]] || {
+            echo "[-] No PT_LOAD segments found in ${stripped_so}" >&2
+            exit 1
+          }
+          while IFS= read -r align; do
+            if [[ "${align}" != "0x4000" ]]; then
+              echo "[-] Unexpected PT_LOAD alignment ${align} (expected 0x4000)" >&2
+              exit 1
+            fi
+          done <<< "${load_aligns}"
+
+          for leaked_path in "${HOME:-}" "${GITHUB_WORKSPACE:-}"; do
+            if [[ -n "${leaked_path}" && "${leaked_path}" != "/" ]] \
+              && grep -Fqa "${leaked_path}" "${stripped_so}"; then
+              echo "[-] Built Turnip HAL embeds host path: ${leaked_path}" >&2
+              exit 1
+            fi
+          done
+
+          driver_version="$(tr -d '[:space:]' < VERSION)"
+          zip_name="${ZIP_PREFIX}-${driver_version}.zip"
+          zip_path="${out_dir}/${zip_name}"
+
+          python3 - "${stripped_so}" "${zip_path}" "${driver_version}" \
+            "${PACKAGE_VERSION}" "${ANDROID_API}" "${SONAME}" <<'PY'
+          import json
+          import re
+          import sys
+          import zipfile
+
+          so_path, zip_path, driver_version, pkg_version, min_api, lib_name = sys.argv[1:]
+          if not re.match(r"^[0-9]+\.[0-9]+\.[0-9]+(-.+)?$", driver_version):
+              raise SystemExit(f"Invalid Mesa driverVersion: {driver_version}")
+
+          meta = {
+              "schemaVersion": 1,
+              "name": "Turnip Adreno 610 (Bengal) Opt",
+              "description": (
+                  "Mesa Turnip Vulkan driver for Adreno 610 / Bengal (A6XX, KGSL, "
+                  "Android 13+) with QTI gralloc, UBWC swapchain/AHB, and YUV/P010 support."
+              ),
+              "author": "theflow",
+              "packageVersion": pkg_version,
+              "vendor": "Mesa",
+              "driverVersion": driver_version,
+              "minApi": int(min_api),
+              "libraryName": lib_name,
+          }
+          meta_json = json.dumps(meta, indent=2) + "\n"
+
+          with zipfile.ZipFile(
+              zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
+          ) as archive:
+              archive.writestr("meta.json", meta_json)
+              archive.write(so_path, arcname=lib_name)
+
+          with zipfile.ZipFile(zip_path, "r") as archive:
+              bad_entry = archive.testzip()
+              if bad_entry is not None:
+                  raise SystemExit(f"Corrupt zip entry: {bad_entry}")
+              if archive.namelist() != ["meta.json", lib_name]:
+                  raise SystemExit(f"Unexpected zip entries: {archive.namelist()}")
+          PY
+
+          echo "[+] Packaged: ${zip_path}"
+          ls -lh "${zip_path}" "${stripped_so}"
+          sha256sum "${zip_path}" "${stripped_so}"
+          echo "zip_path=${zip_path}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload Turnip zip artifact
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.package.outputs.zip_path }}
+          archive: false
+          if-no-files-found: error
