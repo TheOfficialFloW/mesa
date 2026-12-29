@@ -428,6 +428,12 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
       compiler->nir_options.force_indirect_unrolling = nir_var_all,
       compiler->nir_options.lower_device_index_to_zero = true;
       compiler->nir_options.instance_id_includes_base_index = true;
+      /* In fragment shaders, the hardware kill instruction demotes to a helper
+       * invocation. Emit OpKill/discard as demote so surviving lanes in a quad
+       * keep valid implicit-LOD derivatives instead of branching around the
+       * rest of the shader via nir_lower_terminate_to_demote.
+       */
+      compiler->nir_options.discard_is_demote = true;
       /* pre-6xx doesn't have the BNOT modifier support we use for nir_op_bitz. */
       compiler->nir_options.has_bit_test = true;
 
@@ -438,7 +444,7 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
             compiler->nir_options.has_sudot_4x8_sat = true;
       }
 
-      if (dev_info->props.has_dp4acc && dev_info->props.has_compliant_dp4acc) {
+      if (dev_info->props.has_dp4acc) {
          compiler->nir_options.has_sdot_4x8 =
             compiler->nir_options.has_sdot_4x8_sat = true;
       }

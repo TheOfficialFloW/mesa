@@ -40,6 +40,7 @@
 #include "drm-uapi/drm_fourcc.h"
 #include "util/libsync.h"
 #include "util/log.h"
+#include "util/macros.h"
 #include "util/os_file.h"
 #include "util/u_gralloc/u_gralloc.h"
 
@@ -68,6 +69,19 @@ vk_android_get_ugralloc(void)
    static once_flag once = ONCE_FLAG_INIT;
    call_once(&once, vk_android_init_ugralloc_once);
    return _gralloc;
+}
+
+uint64_t
+vk_android_get_modifier_usage(uint64_t modifier)
+{
+   struct u_gralloc *gralloc = vk_android_get_ugralloc();
+   if (gralloc) {
+      uint64_t usage = 0;
+      int ret = u_gralloc_get_modifier_usage(gralloc, modifier, &usage);
+      if (!ret)
+         return usage;
+   }
+   return 0;
 }
 
 static int vk_android_hal_open(const struct hw_module_t *mod, const char *id,
@@ -1028,6 +1042,14 @@ vk_alloc_ahardware_buffer(const VkMemoryAllocateInfo *pAllocateInfo)
    return ahb;
 }
 
+/* Encode per-format swizzle flags in the upper 32 bits of externalFormat so
+ * formats sharing a base VkFormat (NV12 vs NV21, RGBA8 vs RGBX8) stay
+ * distinct without encroaching on the 32-bit VkFormat enum space.
+ */
+#define VK_ANDROID_EXT_FMT_MASK          BITFIELD64_MASK(32)
+#define VK_ANDROID_EXT_FMT_SWAP_RB_BIT   BITFIELD64_BIT(32)
+#define VK_ANDROID_EXT_FMT_ALPHA_ONE_BIT BITFIELD64_BIT(33)
+
 static VkResult
 get_ahb_buffer_format_properties2(
    struct vk_device *device, const struct AHardwareBuffer *buffer,
@@ -1079,9 +1101,15 @@ get_ahb_buffer_format_properties2(
    p->format = vk_ahb_format_to_image_format(desc.format);
 
    VkFormat external_format = p->format;
+   uint64_t external_format_flags = 0;
 
-   if (p->format != VK_FORMAT_UNDEFINED)
+   if (p->format != VK_FORMAT_UNDEFINED) {
+      if (desc.format == AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM) {
+         p->samplerYcbcrConversionComponents.a = VK_COMPONENT_SWIZZLE_ONE;
+         external_format_flags |= VK_ANDROID_EXT_FMT_ALPHA_ONE_BIT;
+      }
       goto finish;
+   }
 
    /* External format only case
     *
@@ -1111,10 +1139,17 @@ get_ahb_buffer_format_properties2(
    switch (info.drm_fourcc) {
    case DRM_FORMAT_YVU420:
       /* Assuming that U and V planes are swapped earlier */
+   case DRM_FORMAT_YUV420:
       external_format = VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM;
       break;
    case DRM_FORMAT_NV12:
       external_format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+      break;
+   case DRM_FORMAT_NV21:
+      external_format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+      p->samplerYcbcrConversionComponents.r = VK_COMPONENT_SWIZZLE_B;
+      p->samplerYcbcrConversionComponents.b = VK_COMPONENT_SWIZZLE_R;
+      external_format_flags |= VK_ANDROID_EXT_FMT_SWAP_RB_BIT;
       break;
    case DRM_FORMAT_P010:
       external_format = VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
@@ -1128,12 +1163,28 @@ get_ahb_buffer_format_properties2(
    case DRM_FORMAT_UYVY:
       external_format = VK_FORMAT_B8G8R8G8_422_UNORM;
       break;
-   case DRM_FORMAT_XBGR8888:
-      /* This can be resolved from IMPLEMENTATION_DEFINED AHB format */
+   case DRM_FORMAT_ABGR8888:
+      /* RGB buffers resolved from IMPLEMENTATION_DEFINED or other opaque HAL
+       * formats must keep RGB_IDENTITY and ITU_FULL rather than querying YUV
+       * color info.
+       */
       external_format = VK_FORMAT_R8G8B8A8_UNORM;
-      break;
+      goto finish;
+   case DRM_FORMAT_XBGR8888:
+      external_format = VK_FORMAT_R8G8B8A8_UNORM;
+      p->samplerYcbcrConversionComponents.a = VK_COMPONENT_SWIZZLE_ONE;
+      external_format_flags |= VK_ANDROID_EXT_FMT_ALPHA_ONE_BIT;
+      goto finish;
+   case DRM_FORMAT_ARGB8888:
+      external_format = VK_FORMAT_B8G8R8A8_UNORM;
+      goto finish;
+   case DRM_FORMAT_XRGB8888:
+      external_format = VK_FORMAT_B8G8R8A8_UNORM;
+      p->samplerYcbcrConversionComponents.a = VK_COMPONENT_SWIZZLE_ONE;
+      external_format_flags |= VK_ANDROID_EXT_FMT_ALPHA_ONE_BIT;
+      goto finish;
    default:
-      mesa_loge("Unsupported external DRM format: %d", info.drm_fourcc);
+      mesa_loge("Unsupported external DRM format: 0x%x", info.drm_fourcc);
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
    }
 
@@ -1175,8 +1226,16 @@ finish:
    device->physical->dispatch_table.GetPhysicalDeviceFormatProperties2(
       (VkPhysicalDevice)device->physical, external_format, &format_properties);
 
+   assert(((uint64_t)external_format & ~VK_ANDROID_EXT_FMT_MASK) == 0);
    p->formatFeatures = format_properties.formatProperties.optimalTilingFeatures;
-   p->externalFormat = external_format;
+   p->externalFormat = (uint64_t)external_format | external_format_flags;
+
+   if (p->format == VK_FORMAT_UNDEFINED &&
+       !(p->formatFeatures & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT)) {
+      mesa_loge("External format %u lacks SAMPLED_IMAGE_BIT",
+                external_format);
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   }
 
    /* From vkGetAndroidHardwareBufferPropertiesANDROID spec:
     * "The formatFeatures member *must* include
@@ -1245,8 +1304,17 @@ vk_common_GetAndroidHardwareBufferPropertiesANDROID(
 
    if (format_resolve) {
       assert(format_prop2->externalFormat != VK_FORMAT_UNDEFINED);
-      format_resolve->colorAttachmentFormat =
-         vk_external_format_to_efr_format((VkFormat)format_prop2->externalFormat);
+      /* External format resolve does not track the NV21 chroma swap, so do
+       * not advertise a resolve format when SWAP_RB is set.
+       */
+      if (format_prop2->externalFormat & VK_ANDROID_EXT_FMT_SWAP_RB_BIT) {
+         format_resolve->colorAttachmentFormat = VK_FORMAT_UNDEFINED;
+      } else {
+         format_resolve->colorAttachmentFormat =
+            vk_external_format_to_efr_format(
+               (VkFormat)(format_prop2->externalFormat &
+                          VK_ANDROID_EXT_FMT_MASK));
+      }
 
       if (format_resolve->colorAttachmentFormat != VK_FORMAT_UNDEFINED) {
          format_prop2->formatFeatures |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT;
@@ -1383,7 +1451,32 @@ vk_android_get_external_format(const void *pnext)
 {
    const VkExternalFormatANDROID *info =
       vk_find_struct_const(pnext, EXTERNAL_FORMAT_ANDROID);
-   return info ? (VkFormat)info->externalFormat : VK_FORMAT_UNDEFINED;
+   if (!info)
+      return VK_FORMAT_UNDEFINED;
+   return (VkFormat)(info->externalFormat & VK_ANDROID_EXT_FMT_MASK);
+}
+
+VkComponentMapping
+vk_android_get_external_format_components(const void *pnext)
+{
+   VkComponentMapping mapping = {
+      .r = VK_COMPONENT_SWIZZLE_IDENTITY,
+      .g = VK_COMPONENT_SWIZZLE_IDENTITY,
+      .b = VK_COMPONENT_SWIZZLE_IDENTITY,
+      .a = VK_COMPONENT_SWIZZLE_IDENTITY,
+   };
+   const VkExternalFormatANDROID *info =
+      vk_find_struct_const(pnext, EXTERNAL_FORMAT_ANDROID);
+   if (!info)
+      return mapping;
+
+   if (info->externalFormat & VK_ANDROID_EXT_FMT_SWAP_RB_BIT) {
+      mapping.r = VK_COMPONENT_SWIZZLE_B;
+      mapping.b = VK_COMPONENT_SWIZZLE_R;
+   }
+   if (info->externalFormat & VK_ANDROID_EXT_FMT_ALPHA_ONE_BIT)
+      mapping.a = VK_COMPONENT_SWIZZLE_ONE;
+   return mapping;
 }
 
 static bool

@@ -29,10 +29,15 @@ elif dep_android_mapper4.found()
   cpp_args_for_u_gralloc += '-DUSE_IMAPPER4_METADATA_API'
   options_for_u_gralloc += 'cpp_std=c++17'
   deps_for_u_gralloc += dep_android_mapper4
+elif with_android_stub and get_option('platform-sdk-version') >= 34
+  files_u_gralloc += files('u_gralloc_aimapper5.c')
+  c_args_for_u_gralloc += '-DUSE_IMAPPER4_METADATA_API'
+  deps_for_u_gralloc += dep_dl
 endif
 
 if with_freedreno_vk or with_gallium_freedreno
   c_args_for_u_gralloc += '-DHAS_FREEDRENO'
+  deps_for_u_gralloc += dep_dl
 endif
 
 _libmesa_u_gralloc = static_library(

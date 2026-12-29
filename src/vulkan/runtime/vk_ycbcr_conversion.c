@@ -58,12 +58,21 @@ vk_common_CreateSamplerYcbcrConversion(VkDevice _device,
    if (external_format != VK_FORMAT_UNDEFINED) {
       assert(pCreateInfo->format == VK_FORMAT_UNDEFINED);
       state->format = external_format;
-   } else {
       /* The Vulkan 1.1.95 spec says:
        *
        *    "When creating an external format conversion, the value of
-       *    components if ignored."
+       *    components is ignored."
+       *
+       * Use the swizzle encoded in externalFormat instead (for example, NV21
+       * chroma swap and RGBX opaque alpha).
        */
+      VkComponentMapping mapping =
+         vk_android_get_external_format_components(pCreateInfo->pNext);
+      state->mapping[0] = mapping.r;
+      state->mapping[1] = mapping.g;
+      state->mapping[2] = mapping.b;
+      state->mapping[3] = mapping.a;
+   } else {
       state->mapping[0] = pCreateInfo->components.r;
       state->mapping[1] = pCreateInfo->components.g;
       state->mapping[2] = pCreateInfo->components.b;

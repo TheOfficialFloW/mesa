@@ -107,6 +107,10 @@ struct tu_render_pass_attachment
    VkSampleCountFlagBits samples;
    uint32_t cpp;
    VkImageAspectFlags clear_mask;
+   /* Sibling D24S8 aspect with DONT_CARE loadOp that may be zero-cleared
+    * alongside clear_mask to avoid a partial read-modify-write on UBWC.
+    */
+   VkImageAspectFlags clear_discard_mask;
 
    /* All views that are used with the attachment in all subpasses. Used to
     * determine which views to apply loadOp/storeOp to.
@@ -179,8 +183,25 @@ struct tu_render_pass
 VK_DEFINE_NONDISP_HANDLE_CASTS(tu_render_pass, base, VkRenderPass,
                                VK_OBJECT_TYPE_RENDER_PASS)
 
+struct tu_dynamic_render_pass_storage
+{
+   struct tu_render_pass_attachment rp_attachments[3 * (MAX_RTS + 1) + 2];
+   struct tu_subpass_attachment color_attachments[MAX_RTS];
+   struct tu_subpass_attachment input_attachments[MAX_RTS + 1];
+   struct tu_subpass_attachment resolve_attachments[MAX_RTS + 1];
+   struct tu_subpass_attachment custom_resolve_attachments[MAX_RTS];
+   struct tu_subpass_attachment unresolve_attachments[MAX_RTS + 1];
+   /* subpasses must immediately follow pass to back pass.subpasses[0]. */
+   struct tu_render_pass pass;
+   struct tu_subpass subpasses[2];
+};
+
 void tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
                                   const VkRenderingInfo *pRenderingInfo);
+
+void tu_init_dynamic_render_pass(struct tu_device *device,
+                                 struct tu_dynamic_render_pass_storage *storage,
+                                 const VkRenderingInfo *pRenderingInfo);
 
 void tu_setup_dynamic_inheritance(struct tu_cmd_buffer *cmd_buffer,
                                   const VkCommandBufferInheritanceRenderingInfo *info);

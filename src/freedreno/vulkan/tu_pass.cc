@@ -226,6 +226,7 @@ tu_render_pass_add_implicit_deps(struct tu_render_pass *pass,
    for (unsigned i = 0; i < info->subpassCount; i++) {
       const VkSubpassDescription2 *subpass = &info->pSubpasses[i];
       bool src_implicit_dep = false;
+      VkAccessFlags dst_access = 0;
 
       for (unsigned j = 0; j < subpass->inputAttachmentCount; j++) {
          uint32_t a = subpass->pInputAttachments[j].attachment;
@@ -233,6 +234,7 @@ tu_render_pass_add_implicit_deps(struct tu_render_pass *pass,
          if (a == VK_ATTACHMENT_UNUSED)
             continue;
 
+         dst_access |= VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
          uint32_t stencil_layout = vk_format_has_stencil(att[a].format) ?
                vk_att_ref_stencil_layout(&subpass->pInputAttachments[j], att) :
                VK_IMAGE_LAYOUT_UNDEFINED;
@@ -249,6 +251,7 @@ tu_render_pass_add_implicit_deps(struct tu_render_pass *pass,
          uint32_t a = subpass->pColorAttachments[j].attachment;
          if (a == VK_ATTACHMENT_UNUSED)
             continue;
+         dst_access |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
          if (att[a].initialLayout != subpass->pColorAttachments[j].layout &&
              !att_used[a] && !has_external_src[i])
             src_implicit_dep = true;
@@ -258,6 +261,7 @@ tu_render_pass_add_implicit_deps(struct tu_render_pass *pass,
       if (subpass->pDepthStencilAttachment &&
           subpass->pDepthStencilAttachment->attachment != VK_ATTACHMENT_UNUSED) {
          uint32_t a = subpass->pDepthStencilAttachment->attachment;
+         dst_access |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
          uint32_t stencil_layout = vk_att_ref_stencil_layout(subpass->pDepthStencilAttachment, att);
          uint32_t stencil_initial_layout = vk_att_desc_stencil_layout(&att[a], false);
 
@@ -274,6 +278,7 @@ tu_render_pass_add_implicit_deps(struct tu_render_pass *pass,
             uint32_t a = subpass->pResolveAttachments[j].attachment;
             if (a == VK_ATTACHMENT_UNUSED)
                continue;
+            dst_access |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
             if (att[a].initialLayout != subpass->pResolveAttachments[j].layout &&
                !att_used[a] && !has_external_src[i])
                src_implicit_dep = true;
@@ -287,6 +292,7 @@ tu_render_pass_add_implicit_deps(struct tu_render_pass *pass,
       if (ds_resolve && ds_resolve->pDepthStencilResolveAttachment &&
           ds_resolve->pDepthStencilResolveAttachment->attachment != VK_ATTACHMENT_UNUSED) {
             uint32_t a = ds_resolve->pDepthStencilResolveAttachment->attachment;
+            dst_access |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
             uint32_t stencil_layout = vk_att_ref_stencil_layout(ds_resolve->pDepthStencilResolveAttachment, att);
             uint32_t stencil_initial_layout = vk_att_desc_stencil_layout(&att[a], false);
 
@@ -298,17 +304,18 @@ tu_render_pass_add_implicit_deps(struct tu_render_pass *pass,
       }
 
       if (src_implicit_dep) {
+         /* Limit dstAccessMask to attachment classes actually used by this
+          * subpass. In particular, omitting INPUT_ATTACHMENT_READ when the
+          * subpass has no input attachments avoids an unnecessary UCHE
+          * invalidate (or SUBPASS_FENCE) and blit cache clean.
+          */
          const VkSubpassDependency2 dep = {
             .srcSubpass = VK_SUBPASS_EXTERNAL,
             .dstSubpass = i,
             .srcStageMask = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
             .dstStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
             .srcAccessMask = 0,
-            .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT |
-                             VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
-                             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .dstAccessMask = dst_access,
             .dependencyFlags = 0,
          };
 
@@ -321,12 +328,14 @@ tu_render_pass_add_implicit_deps(struct tu_render_pass *pass,
    for (int i = info->subpassCount - 1; i >= 0; i--) {
       const VkSubpassDescription2 *subpass = &info->pSubpasses[i];
       bool dst_implicit_dep = false;
+      VkAccessFlags src_access = 0;
 
       for (unsigned j = 0; j < subpass->inputAttachmentCount; j++) {
          uint32_t a = subpass->pInputAttachments[j].attachment;
          if (a == VK_ATTACHMENT_UNUSED)
             continue;
 
+         src_access |= VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
          uint32_t stencil_layout = vk_format_has_stencil(att[a].format) ?
                vk_att_ref_stencil_layout(&subpass->pInputAttachments[j], att) :
                VK_IMAGE_LAYOUT_UNDEFINED;
@@ -343,6 +352,7 @@ tu_render_pass_add_implicit_deps(struct tu_render_pass *pass,
          uint32_t a = subpass->pColorAttachments[j].attachment;
          if (a == VK_ATTACHMENT_UNUSED)
             continue;
+         src_access |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
          if (att[a].finalLayout != subpass->pColorAttachments[j].layout &&
              !att_used[a] && !has_external_dst[i])
             dst_implicit_dep = true;
@@ -352,6 +362,7 @@ tu_render_pass_add_implicit_deps(struct tu_render_pass *pass,
       if (subpass->pDepthStencilAttachment &&
           subpass->pDepthStencilAttachment->attachment != VK_ATTACHMENT_UNUSED) {
          uint32_t a = subpass->pDepthStencilAttachment->attachment;
+         src_access |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
          uint32_t stencil_layout = vk_att_ref_stencil_layout(subpass->pDepthStencilAttachment, att);
          uint32_t stencil_final_layout = vk_att_desc_stencil_layout(&att[a], true);
 
@@ -368,6 +379,7 @@ tu_render_pass_add_implicit_deps(struct tu_render_pass *pass,
             uint32_t a = subpass->pResolveAttachments[j].attachment;
             if (a == VK_ATTACHMENT_UNUSED)
                continue;
+            src_access |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
             if (att[a].finalLayout != subpass->pResolveAttachments[j].layout &&
                 !att_used[a] && !has_external_dst[i])
                dst_implicit_dep = true;
@@ -381,6 +393,7 @@ tu_render_pass_add_implicit_deps(struct tu_render_pass *pass,
       if (ds_resolve && ds_resolve->pDepthStencilResolveAttachment &&
           ds_resolve->pDepthStencilResolveAttachment->attachment != VK_ATTACHMENT_UNUSED) {
             uint32_t a = ds_resolve->pDepthStencilResolveAttachment->attachment;
+            src_access |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
             uint32_t stencil_layout = vk_att_ref_stencil_layout(ds_resolve->pDepthStencilResolveAttachment, att);
             uint32_t stencil_final_layout = vk_att_desc_stencil_layout(&att[a], true);
 
@@ -397,11 +410,7 @@ tu_render_pass_add_implicit_deps(struct tu_render_pass *pass,
             .dstSubpass = VK_SUBPASS_EXTERNAL,
             .srcStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
             .dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-            .srcAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT |
-                             VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
-                             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .srcAccessMask = src_access,
             .dstAccessMask = 0,
             .dependencyFlags = 0,
          };
@@ -680,9 +689,11 @@ tu_render_pass_opt_resolve_unresolve(struct tu_render_pass *pass)
                 */
                if (src_att->clear_mask) {
                   dst_att->clear_mask = src_att->clear_mask;
+                  dst_att->clear_discard_mask = src_att->clear_discard_mask;
                   dst_att->used_views = src_att->used_views;
                   src_att->remapped_clear_att = dst_att_idx;
                   src_att->clear_mask = 0;
+                  src_att->clear_discard_mask = 0;
                   src_att->used_views = 0;
                }
 
@@ -727,9 +738,9 @@ tu_render_pass_opt_resolve_unresolve(struct tu_render_pass *pass)
 /**
  * Checks if the pass should allow IB2 skipping.
  *
- * If any stores or resolves would be emitted in a non-final subpass, then we
- * need to turn off IB2 skipping to make sure that we don't early-return before
- * they happen.
+ * If any stores or resolves would be emitted in a non-final subpass, or any
+ * loads, clears, or unresolves in a non-first subpass, then we need to turn
+ * off IB2 skipping to make sure that we don't early-return before they happen.
  */
 static void
 tu_render_pass_check_ib2_skip(struct tu_render_pass *pass)
@@ -742,12 +753,26 @@ tu_render_pass_check_ib2_skip(struct tu_render_pass *pass)
          pass->allow_ib2_skipping = false;
          return;
       }
+      if ((att->load || att->load_stencil || att->clear_mask) && att->first_subpass_idx != 0) {
+         pass->allow_ib2_skipping = false;
+         return;
+      }
    }
 
    for (int i = 0; i < pass->subpass_count - 1; i++) {
       struct tu_subpass *subpass = &pass->subpasses[i];
       for (int j = 0; j < subpass->resolve_count; j++) {
          if (subpass->resolve_attachments[j].attachment != VK_ATTACHMENT_UNUSED) {
+            pass->allow_ib2_skipping = false;
+            return;
+         }
+      }
+   }
+
+   for (int i = 1; i < pass->subpass_count; i++) {
+      struct tu_subpass *subpass = &pass->subpasses[i];
+      for (int j = 0; j < subpass->unresolve_count; j++) {
+         if (subpass->unresolve_attachments[j].attachment != VK_ATTACHMENT_UNUSED) {
             pass->allow_ib2_skipping = false;
             return;
          }
@@ -800,6 +825,16 @@ tu_gmem_alloc(struct tu_gmem_alloc *allocs,
    }
 
    return alloc;
+}
+
+static uint32_t
+gmem_alloc_blocks(uint32_t pixels, uint32_t cpp, uint32_t gmem_align,
+                  uint32_t block_align_shift)
+{
+   uint32_t block_align = MAX2(1u, cpp >> block_align_shift);
+   uint64_t bytes = static_cast<uint64_t>(pixels) * cpp;
+   uint32_t nblocks = DIV_ROUND_UP(bytes, gmem_align);
+   return ALIGN_NPOT(MAX2(nblocks, 1u), block_align);
 }
 
 static void
@@ -882,11 +917,6 @@ tu_render_pass_gmem_config(struct tu_render_pass *pass,
          goto out;
       }
 
-      /* TODO: this algorithm isn't optimal
-       * for example, two attachments with cpp = {1, 4}
-       * result:  nblocks = {12, 52}, pixels = 196608
-       * optimal: nblocks = {13, 51}, pixels = 208896
-       */
       uint32_t gmem_size = phys_dev->usable_gmem_size_gmem;
       if (layout == TU_GMEM_LAYOUT_AVOID_CCU) {
          gmem_size = MIN2(gmem_size, phys_dev->config_gmem.color_ccu_offset);
@@ -894,36 +924,54 @@ tu_render_pass_gmem_config(struct tu_render_pass *pass,
             gmem_size = MIN2(gmem_size, phys_dev->config_gmem.depth_ccu_offset);
       }
       uint32_t gmem_blocks = gmem_size / gmem_align;
-      uint32_t offset = 0, pixels = ~0u, i;
-      bool layout_impossible = false;
-      for (i = 0; i < num_gmem_alloc; i++) {
-         struct tu_gmem_alloc *alloc = &gmem_alloc[i];
-
-         uint32_t align = MAX2(1, alloc->cpp >> block_align_shift);
-         uint32_t nblocks = MAX2((gmem_blocks * alloc->cpp / cpp_total) & ~(align - 1), align);
-
-         if (nblocks > gmem_blocks) {
-            /* gmem layout impossible */
-            layout_impossible = true;
-            break;
-         }
-
-         gmem_blocks -= nblocks;
-         cpp_total -= alloc->cpp;
-         alloc->gmem_offset = offset;
-         offset += nblocks * gmem_align;
-         pixels = MIN2(pixels, nblocks * gmem_align / alloc->cpp);
-      }
+      uint64_t min_blocks = 0;
+      for (uint32_t i = 0; i < num_gmem_alloc; i++)
+         min_blocks += gmem_alloc_blocks(0, gmem_alloc[i].cpp, gmem_align, block_align_shift);
 
       /* Impossible layouts have no valid GMEM offsets. */
-      if (layout_impossible) {
+      if (min_blocks > gmem_blocks) {
          pass->gmem_pixels[layout] = 0;
          continue;
       }
 
-      pass->gmem_pixels[layout] = pixels;
+      if (num_gmem_alloc == 1) {
+         uint32_t block_align = MAX2(1u, gmem_alloc[0].cpp >> block_align_shift);
+         uint32_t nblocks = ROUND_DOWN_TO_NPOT(gmem_blocks, block_align);
+         gmem_alloc[0].gmem_offset = 0;
+         pass->gmem_pixels[layout] =
+            (static_cast<uint64_t>(nblocks) * gmem_align) / gmem_alloc[0].cpp;
+      } else {
+         /* Binary-search the maximum pixel count whose aligned per-attachment
+          * block counts fit within gmem_blocks (optimal for mixed-cpp
+          * attachments such as D32S8, MRT, and MSAA).
+          */
+         uint32_t lo = 0;
+         uint32_t hi = (static_cast<uint64_t>(gmem_blocks) * gmem_align) / cpp_total;
+         while (lo < hi) {
+            uint32_t mid = lo + (hi - lo + 1) / 2;
+            uint64_t used = 0;
+            for (uint32_t i = 0; i < num_gmem_alloc; i++)
+               used += gmem_alloc_blocks(mid, gmem_alloc[i].cpp, gmem_align, block_align_shift);
+            if (used <= gmem_blocks)
+               lo = mid;
+            else
+               hi = mid - 1;
+         }
 
-      for (i = 0; i < pass->attachment_count; i++) {
+         uint32_t offset = 0;
+         for (uint32_t i = 0; i < num_gmem_alloc; i++) {
+            struct tu_gmem_alloc *alloc = &gmem_alloc[i];
+            uint32_t nblocks = gmem_alloc_blocks(lo, alloc->cpp, gmem_align, block_align_shift);
+
+            alloc->gmem_offset = offset;
+            offset += nblocks * gmem_align;
+         }
+         assert(offset <= gmem_blocks * gmem_align);
+
+         pass->gmem_pixels[layout] = lo;
+      }
+
+      for (uint32_t i = 0; i < pass->attachment_count; i++) {
          struct tu_render_pass_attachment *att = &pass->attachments[i];
          if (!att->gmem)
             continue;
@@ -986,6 +1034,7 @@ attachment_set_ops(struct tu_device *device,
    att->remapped_clear_att = VK_ATTACHMENT_UNUSED;
    att->clear_mask =
       (load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) ? VK_IMAGE_ASPECT_COLOR_BIT : 0;
+   att->clear_discard_mask = 0;
    att->load = (load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
    att->store = (store_op == VK_ATTACHMENT_STORE_OP_STORE);
 
@@ -999,6 +1048,19 @@ attachment_set_ops(struct tu_device *device,
          att->clear_mask = VK_IMAGE_ASPECT_DEPTH_BIT;
       if (stencil_clear)
          att->clear_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+      /* Clearing only one aspect of packed D24S8 forces a read-modify-write
+       * that preserves stale (and potentially incompressible) sibling data in
+       * UBWC blocks. Zero-clear a DONT_CARE sibling aspect unless it is
+       * passthrough (STORE_OP_NONE). Keep clear_mask itself unchanged so LRZ
+       * does not inspect an uninitialized depth clear value.
+       */
+      if (att->clear_mask == VK_IMAGE_ASPECT_DEPTH_BIT && stencil_load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
+          stencil_store_op != VK_ATTACHMENT_STORE_OP_NONE_EXT) {
+         att->clear_discard_mask = VK_IMAGE_ASPECT_STENCIL_BIT;
+      } else if (att->clear_mask == VK_IMAGE_ASPECT_STENCIL_BIT && load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
+                 store_op != VK_ATTACHMENT_STORE_OP_NONE_EXT) {
+         att->clear_discard_mask = VK_IMAGE_ASPECT_DEPTH_BIT;
+      }
       if (stencil_load)
          att->load = true;
       if (stencil_store)
@@ -1031,6 +1093,25 @@ attachment_set_ops(struct tu_device *device,
    default:
       break;
    }
+}
+
+/* Map a user depth/stencil attachment to the loadOp of its synthesized MSRTSS
+ * multisampled attachment. Only preserve DONT_CARE when the aspect is actually
+ * present and discarded without STORE_OP_NONE, so attachment_set_ops() cannot
+ * set clear_discard_mask and zero-clear a sibling aspect populated by the
+ * preceding unresolve.
+ */
+static VkAttachmentLoadOp
+tu_msrtss_temp_load_op(const VkRenderingAttachmentInfo *att_info)
+{
+   if (!att_info || att_info->imageView == VK_NULL_HANDLE)
+      return VK_ATTACHMENT_LOAD_OP_NONE_EXT;
+   if (att_info->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+      return VK_ATTACHMENT_LOAD_OP_CLEAR;
+   if (att_info->loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
+       att_info->storeOp != VK_ATTACHMENT_STORE_OP_NONE_EXT)
+      return VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+   return VK_ATTACHMENT_LOAD_OP_NONE_EXT;
 }
 
 static bool
@@ -1481,14 +1562,21 @@ tu_setup_dynamic_attachment(struct tu_render_pass_attachment *att,
       att->cpp = vk_format_get_blocksize(att->format) * att->samples;
 }
 
-void
-tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
-                             const VkRenderingInfo *info)
+static void
+tu_setup_dynamic_render_pass_impl(
+   struct tu_device *device,
+   struct tu_render_pass *pass,
+   struct tu_subpass *subpasses,
+   struct tu_render_pass_attachment *rp_attachments,
+   struct tu_subpass_attachment *color_attachments,
+   struct tu_subpass_attachment *input_attachments,
+   struct tu_subpass_attachment *resolve_attachments,
+   struct tu_subpass_attachment *custom_resolve_attachments,
+   struct tu_subpass_attachment *unresolve_attachments,
+   const VkRenderingInfo *info)
 {
-   struct tu_device *device = cmd_buffer->device;
-   struct tu_render_pass *pass = &cmd_buffer->dynamic_pass;
-   struct tu_subpass *subpass = &cmd_buffer->dynamic_subpasses[0];
-   struct tu_subpass *resolve_subpass = &cmd_buffer->dynamic_subpasses[1];
+   struct tu_subpass *subpass = &subpasses[0];
+   struct tu_subpass *resolve_subpass = &subpasses[1];
    const VkMultisampledRenderToSingleSampledInfoEXT *msrtss =
       vk_find_struct_const(info->pNext,
                            MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_INFO_EXT);
@@ -1502,9 +1590,8 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
       resolve_subpass->samples = VK_SAMPLE_COUNT_1_BIT;
       resolve_subpass->color_count = info->colorAttachmentCount;
       resolve_subpass->input_count = info->colorAttachmentCount + 1;
-      resolve_subpass->color_attachments =
-         cmd_buffer->dynamic_custom_resolve_attachments;
-      resolve_subpass->input_attachments = cmd_buffer->dynamic_input_attachments;
+      resolve_subpass->color_attachments = custom_resolve_attachments;
+      resolve_subpass->input_attachments = input_attachments;
       resolve_subpass->input_attachments_written = true;
       resolve_subpass->multiview_mask = info->viewMask;
       resolve_subpass->legacy_dithering_enabled = info->flags &
@@ -1525,20 +1612,20 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
     * custom resolves can still resolve other attachments through the
     * fixed-function path.
     */
-   subpass->resolve_attachments = cmd_buffer->dynamic_resolve_attachments;
+   subpass->resolve_attachments = resolve_attachments;
    subpass->resolve_count = info->colorAttachmentCount;
 
-   pass->attachments = cmd_buffer->dynamic_rp_attachments;
+   pass->attachments = rp_attachments;
 
    subpass->color_count = info->colorAttachmentCount;
    if (msrtss)
       subpass->unresolve_count = info->colorAttachmentCount;
    subpass->input_count = info->colorAttachmentCount + 1;
-   subpass->color_attachments = cmd_buffer->dynamic_color_attachments;
-   subpass->input_attachments = cmd_buffer->dynamic_input_attachments;
+   subpass->color_attachments = color_attachments;
+   subpass->input_attachments = input_attachments;
    /* Input attachments are always attachments of the current rendering. */
    subpass->input_attachments_written = true;
-   subpass->unresolve_attachments = cmd_buffer->dynamic_unresolve_attachments;
+   subpass->unresolve_attachments = unresolve_attachments;
    subpass->multiview_mask = info->viewMask;
    subpass->legacy_dithering_enabled = info->flags &
       VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT;
@@ -1550,8 +1637,7 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
     * tu_render_pass_patch_input_gmem(). Initialize this for all possible
     * attachments now so we don't have to update it later.
     */
-   for (unsigned i = 0; i < ARRAY_SIZE(cmd_buffer->dynamic_input_attachments);
-        i++) {
+   for (unsigned i = 0; i < MAX_RTS + 1; i++) {
       subpass->input_attachments[i].patch_input_gmem = true;
    }
 
@@ -1909,14 +1995,8 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
                tu_setup_dynamic_attachment(att, view, msrtss->rasterizationSamples);
                uint32_t att_idx = a++;
 
-               VkAttachmentLoadOp load_op =
-                  (info->pDepthAttachment && info->pDepthAttachment->imageView &&
-                   info->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) ?
-                     VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-               VkAttachmentLoadOp stencil_load_op =
-                  (info->pStencilAttachment && info->pStencilAttachment->imageView &&
-                   info->pStencilAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) ?
-                     VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+               VkAttachmentLoadOp load_op = tu_msrtss_temp_load_op(info->pDepthAttachment);
+               VkAttachmentLoadOp stencil_load_op = tu_msrtss_temp_load_op(info->pStencilAttachment);
                attachment_set_ops(device, att, load_op, stencil_load_op,
                                   VK_ATTACHMENT_STORE_OP_DONT_CARE,
                                   VK_ATTACHMENT_STORE_OP_DONT_CARE);
@@ -1945,6 +2025,32 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
    tu_render_pass_gmem_config(pass, device->physical_device);
    tu_render_pass_bandwidth_config(pass);
    tu_render_pass_calc_views(pass);
+}
+
+void
+tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
+                             const VkRenderingInfo *info)
+{
+   tu_setup_dynamic_render_pass_impl(
+      cmd_buffer->device, &cmd_buffer->dynamic_pass,
+      cmd_buffer->dynamic_subpasses, cmd_buffer->dynamic_rp_attachments,
+      cmd_buffer->dynamic_color_attachments,
+      cmd_buffer->dynamic_input_attachments,
+      cmd_buffer->dynamic_resolve_attachments,
+      cmd_buffer->dynamic_custom_resolve_attachments,
+      cmd_buffer->dynamic_unresolve_attachments, info);
+}
+
+void
+tu_init_dynamic_render_pass(struct tu_device *device,
+                            struct tu_dynamic_render_pass_storage *storage,
+                            const VkRenderingInfo *info)
+{
+   tu_setup_dynamic_render_pass_impl(
+      device, &storage->pass, storage->subpasses, storage->rp_attachments,
+      storage->color_attachments, storage->input_attachments,
+      storage->resolve_attachments, storage->custom_resolve_attachments,
+      storage->unresolve_attachments, info);
 }
 
 void

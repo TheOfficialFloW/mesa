@@ -782,11 +782,20 @@ ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v)
       }
    }
 
+   const bool skip_sam_prefetch =
+      v->type != MESA_SHADER_FRAGMENT && info->props.non_fs_sam_prefetch_quirk;
+
    nir_foreach_block (block, main) {
       nir_foreach_instr (instr, block) {
          nir_def *descs[2] = { NULL, NULL };
          nir_def *preamble_descs[2] = { NULL, NULL };
          get_descriptors(instr, descs);
+
+         /* Skip dummy sam prefetches outside FS where they can fault, while
+          * preserving resinfo (SSBO/image/samplerless tex) and ldc (UBO).
+          */
+         if (skip_sam_prefetch && descs[1] != NULL)
+            continue;
 
          /* Bail unless we found at least one bindless descriptor */
          if (!(should_prefetch_descriptor(descs[0]) ||

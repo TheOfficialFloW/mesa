@@ -18,6 +18,8 @@
 #include "tu_cs.h"
 #include "tu_suballoc.h"
 
+struct hash_table_u64;
+
 /* Autotune allows for us to tune rendering parameters (such as GMEM vs SYSMEM, tile size divisor, etc.) based on
  * dynamic analysis of the rendering workload via on-GPU profiling. This lets us make much better decisions than static
  * analysis, since we can adapt to the actual workload rather than relying on heuristics.
@@ -128,7 +130,7 @@ struct tu_autotune {
       uint32_t fence; /* The fence value which is used to signal the completion of the CB submission. This is used to
                          determine when the entries can be processed. */
       std::vector<std::unique_ptr<rp_entry>> entries;
-      std::unordered_map<uint64_t, uint32_t> all_renderpasses;
+      bool has_renderpasses = false; /* Whether any RP instance was recorded into this batch. */
 
       rp_batch_preempt_latency preempt_latency;
 
@@ -161,7 +163,7 @@ struct tu_autotune {
     * Note: This must be called regularly to process the entries that have been written by the GPU. We currently do this
     *       in the on_submit() method, which is called on every submit of a command buffer.
     */
-   void process_entries();
+   void process_entries(uint64_t now);
 
    void process_batch_preempt_data(rp_entry_batch &batch);
 
@@ -222,10 +224,15 @@ struct tu_autotune {
    std::shared_mutex rp_mutex;
    uint64_t last_reap_ts = 0;
 
-   /* Note: These will internally lock rp_mutex internally, no need to lock it. */
+   /* Monotonic time sampled once per submit for history usage timestamps and
+    * lock expiry checks so recording a render pass does not read the clock.
+    */
+   std::atomic<uint64_t> coarse_now_ns;
+
+   /* Note: These will internally lock rp_mutex, no need to lock it. */
    rp_history_handle find_rp_history(const rp_key &key);
-   rp_history_handle find_or_create_rp_history(const rp_key &key);
-   void reap_old_rp_histories();
+   rp_history_handle find_or_create_rp_history(const rp_key &key, uint64_t now);
+   void reap_old_rp_histories(uint64_t now);
 
    /** Preemption Latency Tracking **/
 
@@ -256,7 +263,7 @@ struct tu_autotune {
    struct tu_draw_state reset_rp_hash_draw_state;
 
    bool supports_preempt_latency_tracking() const;
-   void cleanup_latency_tracking();
+   void cleanup_latency_tracking(uint64_t now);
    tu_autotune::rp_latency_info get_rp_latency_info(uint64_t rp_hash, bool unmark_sensitive);
    void write_preempt_counters_to_iova(struct tu_cs *cs,
                                        bool emit_selector,
@@ -283,6 +290,12 @@ struct tu_autotune {
       /* A batch of all entries from RPs within this CB. */
       std::shared_ptr<rp_entry_batch> batch;
 
+      /* How many times each RP hash was seen in this CB, for salting repeated
+       * instances. Lazily created and kept across resets; values store the seen
+       * count (1-based) so NULL unambiguously means absent.
+       */
+      struct hash_table_u64 *rp_instances = nullptr;
+
       /* Creates a new RP entry attached to this CB. */
       rp_entry *
       attach_rp_entry(struct tu_device *device, rp_history_handle &&history, config_t config, uint32_t draw_count);
@@ -294,6 +307,11 @@ struct tu_autotune {
     public:
       cmd_buf_ctx(struct tu_autotune &autotune);
       ~cmd_buf_ctx();
+
+      cmd_buf_ctx(const cmd_buf_ctx &) = delete;
+      cmd_buf_ctx &operator=(const cmd_buf_ctx &) = delete;
+      cmd_buf_ctx(cmd_buf_ctx &&) = delete;
+      cmd_buf_ctx &operator=(cmd_buf_ctx &&) = delete;
 
       rp_key generate_rp_key(const struct tu_render_pass *pass,
                              const struct tu_framebuffer *framebuffer,

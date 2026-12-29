@@ -212,15 +212,6 @@ tu_spirv_to_nir(struct tu_device *dev,
    if (result != VK_SUCCESS)
       return NULL;
 
-   if (stage == MESA_SHADER_FRAGMENT) {
-      bool progress = false;
-      NIR_PASS(progress, nir, nir_lower_terminate_to_demote);
-      if (progress) {
-         NIR_PASS(_, nir, nir_lower_halt_to_return);
-         NIR_PASS(_, nir, nir_lower_returns);
-      }
-   }
-
    /* ir3 uses num_ubos and num_ssbos to track the number of *bindful*
     * UBOs/SSBOs, but spirv_to_nir sets them to the total number of objects
     * which is useless for us, so reset them here.
@@ -289,6 +280,22 @@ tu_spirv_to_nir(struct tu_device *dev,
       .discard_ok = true,
    };
    NIR_PASS(_, nir, nir_opt_peephole_select, &peephole_select_options);
+
+   /* Lower terminate after flattening simple discard branches into terminate_if
+    * so nir_lower_terminate_to_demote emits a top-level demote_if that
+    * nir_opt_move_discards_to_top can hoist ahead of unrelated texture fetches.
+    * This must still run before lowering IO vars to temporaries.
+    */
+   if (stage == MESA_SHADER_FRAGMENT) {
+      bool progress = false;
+      NIR_PASS(progress, nir, nir_lower_terminate_to_demote);
+      if (progress) {
+         NIR_PASS(_, nir, nir_lower_halt_to_return);
+         NIR_PASS(_, nir, nir_lower_returns);
+         NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+         NIR_PASS(_, nir, nir_opt_dead_cf);
+      }
+   }
 
    if (nir_is_denorm_preserve(nir->info.float_controls_execution_mode, 32)) {
       tu_nir_lower_softfloat32(dev, nir);
@@ -2718,8 +2725,11 @@ tu6_emit_fs_inputs(struct tu_cs *cs, const struct ir3_shader_variant *fs)
    enum a6xx_threadsize thrsz = fs->info.double_threadsize ? THREAD128 : THREAD64;
    tu_cs_emit_regs(cs, SP_PS_WAVE_CNTL(CHIP, .threadsize = thrsz, .varyings = enable_varyings));
 
-   bool need_size = !cs->device->physical_device->info->props.has_implicit_fragface_fragcoord_ij_linear &&
-                    (fs->frag_face || fs->fragcoord_compmask != 0);
+   const struct fd_dev_info *info = cs->device->physical_device->info;
+   uint32_t fragcoord_ij_mask =
+      info->props.has_implicit_fragcoord_xy_ij_linear ? WRITEMASK_ZW : WRITEMASK_XYZW;
+   bool need_size = !info->props.has_implicit_fragface_fragcoord_ij_linear &&
+                    (fs->frag_face || (fs->fragcoord_compmask & fragcoord_ij_mask) != 0);
    bool need_size_persamp = false;
    if (VALIDREG(ij_regid[IJ_PERSP_CENTER_RHW])) {
       if (sample_shading)

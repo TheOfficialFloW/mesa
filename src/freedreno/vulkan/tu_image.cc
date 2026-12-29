@@ -15,6 +15,7 @@
 #include "util/u_atomic.h"
 #include "util/u_debug.h"
 #include "vk_android.h"
+#include "vk_common_entrypoints.h"
 #include "vk_debug_utils.h"
 #include "vk_util.h"
 #include "vk_ycbcr_conversion.h"
@@ -184,6 +185,8 @@ tu_image_view_init(struct tu_device *device,
       vk_ycbcr_conversion_from_handle(ycbcr_conversion->conversion) : NULL;
    const VkImageViewSampleWeightCreateInfoQCOM *sample_weights =
       vk_find_struct_const(pCreateInfo->pNext, IMAGE_VIEW_SAMPLE_WEIGHT_CREATE_INFO_QCOM);
+   const VkImageViewASTCDecodeModeEXT *astc_decode =
+      vk_find_struct_const(pCreateInfo->pNext, IMAGE_VIEW_ASTC_DECODE_MODE_EXT);
 
    vk_image_view_init(&device->vk, &iview->vk, pCreateInfo);
    assert(iview->vk.format != VK_FORMAT_UNDEFINED);
@@ -213,6 +216,14 @@ tu_image_view_init(struct tu_device *device,
       }
    }
 
+   if (image->vk.format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 &&
+       aspect_mask == VK_IMAGE_ASPECT_PLANE_0_BIT) {
+      /* P010 plane 0 uses a special UBWC compression scheme; reinterpreting it
+       * requires MUTABLE_FORMAT_BIT, which disables UBWC and tiling.
+       */
+      assert(!layouts[0]->ubwc);
+   }
+
    if (aspect_mask == VK_IMAGE_ASPECT_COLOR_BIT &&
        vk_format_get_plane_count(iview->vk.format) > 1) {
       layouts[1] = &image->layout[1];
@@ -230,6 +241,9 @@ tu_image_view_init(struct tu_device *device,
    args.level_count = vk_image_subresource_level_count(&image->vk, range);
    args.min_lod_clamp = iview->vk.min_lod;
    args.format = tu_format_for_aspect(format, aspect_mask);
+   args.astc_decode_unorm8 = astc_decode && astc_decode->decodeMode == VK_FORMAT_R8G8B8A8_UNORM &&
+                             util_format_description(args.format)->layout == UTIL_FORMAT_LAYOUT_ASTC &&
+                             !util_format_is_astc_hdr(args.format) && !util_format_is_srgb(args.format);
    vk_component_mapping_to_pipe_swizzle(pCreateInfo->components, args.swiz);
    if (conversion) {
       unsigned char conversion_swiz[4], create_swiz[4];
@@ -431,6 +445,17 @@ ubwc_possible(struct tu_device *device,
       return false;
    }
 
+   /* A6XX lacks TPL1_A2D_BLT_CNTL raw copy for lossless P010 UBWC transfers;
+    * keep P010 uncompressed when transfer usage is set while allowing UBWC
+    * for sampled-only imported AHBs.
+    */
+   if (info->chip < A7XX &&
+       format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 &&
+       (usage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                 VK_IMAGE_USAGE_TRANSFER_DST_BIT))) {
+      return false;
+   }
+
    return true;
 }
 
@@ -568,8 +593,12 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
    /* Force to either use tiled layout or linear for all mip layers. */
    bool force_disable_linear_fallback = false;
 
-   /* use linear tiling if requested */
-   if (pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR) {
+   /* Use linear tiling if requested, unless an explicit UBWC modifier
+    * overrides it (such as an imported AHB allocated with UBWC despite
+    * VK_IMAGE_TILING_LINEAR).
+    */
+   if (pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR &&
+       modifier != DRM_FORMAT_MOD_QCOM_COMPRESSED) {
       force_linear_tile = true;
    }
 
@@ -609,12 +638,14 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
       force_linear_tile = true;
    }
 
-   if (force_linear_tile ||
-       !ubwc_possible(device, image->vk.format, pCreateInfo->imageType,
-                      pCreateInfo->flags, pCreateInfo->usage,
-                      image->vk.stencil_usage,
-                      device->physical_device->info, pCreateInfo->samples,
-                      pCreateInfo->mipLevels, device->use_z24uint_s8uint))
+   const bool can_ubwc =
+      !force_linear_tile &&
+      ubwc_possible(device, image->vk.format, pCreateInfo->imageType,
+                    pCreateInfo->flags, pCreateInfo->usage,
+                    image->vk.stencil_usage,
+                    device->physical_device->info, pCreateInfo->samples,
+                    pCreateInfo->mipLevels, device->use_z24uint_s8uint);
+   if (!can_ubwc)
       ubwc_enabled = false;
 
    /* Mutable images can be reinterpreted as any other compatible format.
@@ -632,15 +663,24 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
        !vk_format_is_depth_or_stencil(image->vk.format)) {
       const VkImageFormatListCreateInfo *fmt_list =
          vk_find_struct_const(pCreateInfo->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
-      if (!tu6_mutable_format_list_ubwc_compatible(device->physical_device->info,
+      /* Unlike NV12 (which maps R8_UNORM plane 0 to Y8_UNORM), P010 has no
+       * UBWC-compatible single-plane view format, so even a one-entry format
+       * list naming a plane format must fall back to linear.
+       */
+      const bool p010_mutable_view =
+         pCreateInfo->format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 &&
+         (!fmt_list || fmt_list->viewFormatCount != 1 || fmt_list->pViewFormats[0] != pCreateInfo->format);
+      if (p010_mutable_view ||
+          !tu6_mutable_format_list_ubwc_compatible(device->physical_device->info,
                                                    fmt_list)) {
          bool mutable_ubwc_fc = device->physical_device->info->props.ubwc_all_formats_compatible;
 
-         /* NV12 uses a special compression scheme for the Y channel which
-          * doesn't support reinterpretation. We have to fall back to linear
-          * always.
+         /* NV12 and P010 use a special compression scheme for the Y channel
+          * which doesn't support reinterpretation. We have to fall back to
+          * linear always.
           */
-         if (pCreateInfo->format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM) {
+         if (pCreateInfo->format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ||
+             pCreateInfo->format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16) {
             if (ubwc_enabled) {
                perf_debug(
                   device,
@@ -734,6 +774,24 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
       force_linear_tile = true;
    }
 
+   /* Multi-plane YCbCr descriptors share a single tile mode and UBWC flag
+    * across all planes. If a subsampled chroma plane is narrower than the
+    * linear fallback threshold, fdl6_layout_image() would drop only that
+    * plane to linear, so keep every plane linear instead unless an explicit
+    * DRM_FORMAT_MOD_QCOM_COMPRESSED modifier forces UBWC on all planes.
+    */
+   if (!force_linear_tile && modifier != DRM_FORMAT_MOD_QCOM_COMPRESSED &&
+       vk_format_get_ycbcr_info(image->vk.format) && tu6_plane_count(image->vk.format) > 1) {
+      uint32_t plane_count = tu6_plane_count(image->vk.format);
+      for (uint32_t i = 0; i < plane_count; i++) {
+         uint32_t pw = vk_format_get_plane_width(image->vk.format, i, image->vk.extent.width);
+         if (pw < FDL_LINEAR_FALLBACK_THRESHOLD) {
+            force_linear_tile = true;
+            break;
+         }
+      }
+   }
+
    if (force_linear_tile) {
       tile_mode = TILE6_LINEAR;
       ubwc_enabled = false;
@@ -748,7 +806,9 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
     */
    bool force_ubwc = false;
    if (modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED) {
-      assert(!force_linear_tile);
+      if (!tiling_possible(image->vk.format) || force_linear_tile || !can_ubwc)
+         return vk_error(device, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+      tile_mode = TILE6_3;
       ubwc_enabled = true;
       force_ubwc = true;
    }
@@ -758,7 +818,10 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
     */
    if (has_r8g8 && tile_mode == TILE6_3 &&
        (image->vk.usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT)) {
+      if (force_ubwc)
+         return vk_error(device, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
       tile_mode = TILE6_LINEAR;
+      ubwc_enabled = false;
    }
 
    /* We cannot support sparse residency with linear images, it should've been
@@ -1799,3 +1862,64 @@ tu_bind_sparse_image(struct tu_device *device, void *submit,
    }
 }
 
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+uint64_t
+tu_android_get_ubwc_usage(const struct tu_physical_device *physical_device,
+                          VkFormat format,
+                          VkImageCreateFlags create_flags,
+                          VkImageUsageFlags image_usage)
+{
+   if (TU_DEBUG(NOUBWC))
+      return 0;
+
+   /* Keep storage-capable AHBs uncompressed for cross-API compatibility. */
+   if (image_usage & VK_IMAGE_USAGE_STORAGE_BIT)
+      return 0;
+
+   switch (format) {
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_R8G8B8A8_SRGB:
+   case VK_FORMAT_R5G6B5_UNORM_PACK16:
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+   case VK_FORMAT_R16G16B16A16_SFLOAT:
+      break;
+   default:
+      return 0;
+   }
+
+   if (!ubwc_possible(NULL, format, VK_IMAGE_TYPE_2D, create_flags, image_usage, 0,
+                      physical_device->info, VK_SAMPLE_COUNT_1_BIT, 1, false))
+      return 0;
+
+   return vk_android_get_modifier_usage(DRM_FORMAT_MOD_QCOM_COMPRESSED);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tu_GetSwapchainGrallocUsageANDROID(VkDevice _device, VkFormat format, VkImageUsageFlags imageUsage, int *grallocUsage)
+{
+   VK_FROM_HANDLE(tu_device, device, _device);
+   VkResult res = vk_common_GetSwapchainGrallocUsageANDROID(_device, format, imageUsage, grallocUsage);
+   if (res == VK_SUCCESS) {
+      uint64_t ubwc_usage = tu_android_get_ubwc_usage(device->physical_device, format, 0, imageUsage);
+      if (ubwc_usage <= UINT32_MAX)
+         *grallocUsage |= (int) ubwc_usage;
+   }
+   return res;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tu_GetSwapchainGrallocUsage2ANDROID(VkDevice _device,
+                                    VkFormat format,
+                                    VkImageUsageFlags imageUsage,
+                                    VkSwapchainImageUsageFlagsANDROID swapchainImageUsage,
+                                    uint64_t *grallocConsumerUsage,
+                                    uint64_t *grallocProducerUsage)
+{
+   VK_FROM_HANDLE(tu_device, device, _device);
+   VkResult res = vk_common_GetSwapchainGrallocUsage2ANDROID(_device, format, imageUsage, swapchainImageUsage,
+                                                             grallocConsumerUsage, grallocProducerUsage);
+   if (res == VK_SUCCESS && !(swapchainImageUsage & VK_SWAPCHAIN_IMAGE_USAGE_SHARED_BIT_ANDROID))
+      *grallocProducerUsage |= tu_android_get_ubwc_usage(device->physical_device, format, 0, imageUsage);
+   return res;
+}
+#endif

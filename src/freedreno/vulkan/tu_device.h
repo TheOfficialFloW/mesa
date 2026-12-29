@@ -14,6 +14,7 @@
 #include "perfcntrs/freedreno_perfcntr.h"
 
 #include "util/rwlock.h"
+#include "util/simple_mtx.h"
 #include "util/u_vector.h"
 #include "util/vma.h"
 #include "vk_device_memory.h"
@@ -134,6 +135,8 @@ struct tu_physical_device
    bool has_iova_align;
    /* Whether the kernel can read the GPU timestamp. */
    bool has_gpu_timestamp;
+   /* Whether the kernel supports querying per-context GPU fault reports. */
+   bool has_device_fault;
    uint64_t va_start;
    uint64_t va_size;
 
@@ -188,6 +191,11 @@ struct tu_physical_device
    struct tu_memory_heap heap;
    /* Heap usage, shared with other instances using the same device */
    struct vk_memory_budget *memory_budget;
+   /* Cached available system memory sample for heap budget queries. */
+   simple_mtx_t mem_budget_mtx;
+   uint64_t mem_available;
+   uint64_t mem_used_at_sample;
+   int64_t mem_available_at;
 
    struct vk_sync_type syncobj_type;
    struct vk_sync_timeline_type timeline_type;
@@ -304,6 +312,7 @@ struct tu_pvtmem_bo {
       uint32_t per_fiber_size, per_sp_size;
 };
 
+struct tu_kgsl_queue_submit;
 struct tu_virtio_device;
 
 struct tu_device
@@ -491,6 +500,8 @@ struct tu_device
 
    bool use_z24uint_s8uint;
    bool use_lrz;
+   /* Whether bin_preamble_entry enables A7XX concurrent resolve and unresolve. */
+   bool bin_preamble_concurrent_resolve;
 
    struct fd_rd_output rd_output;
 
@@ -500,10 +511,19 @@ struct tu_device
    uint32_t vis_stream_count;
    uint32_t vis_stream_size;
 
+   /* Cached tu_kgsl_queue_submit recycled across submissions. */
+   struct tu_kgsl_queue_submit *kgsl_cached_submit;
+
    /* Monotonically increasing counter assigned to each tu_image at creation. */
    uint64_t next_image_id;
 };
 VK_DEFINE_HANDLE_CASTS(tu_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
+
+static inline bool
+tu_device_allows_cb(const struct tu_device *dev)
+{
+   return dev->physical_device->info->props.has_bv && dev->instance->drirc.perf.allow_concurrent_binning;
+}
 
 template <chip_range_support>
 struct TU_TESS;
@@ -594,6 +614,7 @@ struct tu_framebuffer
    uint32_t width;
    uint32_t height;
    uint32_t layers;
+   uint32_t subpass_count;
 
    struct tu_device_memory *depth_mem, *color_mem;
 

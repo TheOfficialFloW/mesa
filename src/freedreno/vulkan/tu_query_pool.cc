@@ -1097,6 +1097,102 @@ tu_ResetQueryPool(VkDevice device,
 }
 TU_GENX(tu_ResetQueryPool);
 
+/* On A7XX+, a single RB_DONE_TS barrier waits for all deferred ZPASS_DONE
+ * writes, so each deferred query only emits CP_MEM_TO_MEM (header + 9 payload
+ * dwords) in the shared accumulation IB2. On A6XX, each deferred query also
+ * emits CP_MEM_WRITE (header + 4 payload dwords) in the sentinel-arming IB2
+ * and CP_WAIT_REG_MEM (header + 6 payload dwords) before CP_MEM_TO_MEM. Cap
+ * the batch so both IB2s fit within the hardware IB limit of 0x0fffff dwords
+ * (see tu_sanitize_ib_size in tu_cs.cc).
+ */
+static constexpr uint32_t TU_DEFERRED_OQ_ARM_DWORDS = 1 + 4;
+static constexpr uint32_t TU_DEFERRED_OQ_ACCUM_DWORDS = 1 + 9;
+static constexpr uint32_t TU_DEFERRED_OQ_WAIT_ACCUM_DWORDS =
+   (1 + 6) + TU_DEFERRED_OQ_ACCUM_DWORDS;
+static_assert(TU_DEFERRED_OQ_ARM_DWORDS <= TU_DEFERRED_OQ_WAIT_ACCUM_DWORDS);
+static constexpr uint32_t TU_MAX_DEFERRED_OQ =
+   0x0fffff / TU_DEFERRED_OQ_WAIT_ACCUM_DWORDS;
+
+static bool
+can_defer_occlusion_query(const struct tu_cmd_buffer *cmdbuf)
+{
+   return !cmdbuf->device->physical_device->info->props.has_event_write_sample_count &&
+          cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && !cmdbuf->state.suspending &&
+          cmdbuf->state.suspend_resume == SR_NONE &&
+          util_dynarray_num_elements(&cmdbuf->deferred_oq_iovas, uint64_t) < TU_MAX_DEFERRED_OQ;
+}
+
+template <chip CHIP>
+static void
+emit_zpass_done(struct tu_cs *cs, uint64_t iova)
+{
+   tu_cs_emit_regs(cs,
+                   A6XX_RB_SAMPLE_COUNTER_BASE(.qword = iova));
+   tu_cs_emit_pkt7(cs, CP_EVENT_WRITE, 1);
+   tu_cs_emit(cs, ZPASS_DONE);
+   if (CHIP == A7XX &&
+       cs->device->physical_device->info->props.zpass_done_needs_ccu_clean_depth) {
+      /* Copied from blob's cmdstream, not sure why it is done. */
+      tu_cs_emit_pkt7(cs, CP_EVENT_WRITE, 1);
+      tu_cs_emit(cs, CCU_CLEAN_DEPTH);
+   }
+}
+
+static void
+emit_occlusion_query_accum(struct tu_cs *cs, uint64_t slot_iova)
+{
+   uint64_t begin_iova = slot_iova + offsetof(struct occlusion_query_slot, begin);
+   uint64_t result_iova = slot_iova + offsetof(struct occlusion_query_slot, result);
+   uint64_t end_iova = slot_iova + offsetof(struct occlusion_query_slot, end);
+
+   /* result (dst) = result (srcA) + end (srcB) - begin (srcC) */
+   tu_cs_emit_pkt7(cs, CP_MEM_TO_MEM, 9);
+   tu_cs_emit(cs, CP_MEM_TO_MEM_0_DOUBLE | CP_MEM_TO_MEM_0_NEG_C);
+   tu_cs_emit_qw(cs, result_iova);
+   tu_cs_emit_qw(cs, result_iova);
+   tu_cs_emit_qw(cs, end_iova);
+   tu_cs_emit_qw(cs, begin_iova);
+}
+
+static void
+emit_occlusion_query_wait_and_accum(struct tu_cs *cs, uint64_t slot_iova)
+{
+   uint64_t end_iova = slot_iova + offsetof(struct occlusion_query_slot, end);
+
+   tu_cs_emit_pkt7(cs, CP_WAIT_REG_MEM, 6);
+   tu_cs_emit(cs, CP_WAIT_REG_MEM_0_FUNCTION(WRITE_NE) |
+                  CP_WAIT_REG_MEM_0_POLL(POLL_MEMORY));
+   tu_cs_emit_qw(cs, end_iova);
+   tu_cs_emit(cs, CP_WAIT_REG_MEM_3_REF(0xffffffff));
+   tu_cs_emit(cs, CP_WAIT_REG_MEM_4_MASK(~0));
+   tu_cs_emit(cs, CP_WAIT_REG_MEM_5_DELAY_LOOP_CYCLES(16));
+
+   emit_occlusion_query_accum(cs, slot_iova);
+}
+
+static void
+emit_deferred_oq_arm(const struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+{
+   util_dynarray_foreach (&cmd->deferred_oq_iovas, uint64_t, slot_ptr) {
+      uint64_t end_iova = *slot_ptr + offsetof(struct occlusion_query_slot, end);
+      tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
+      tu_cs_emit_qw(cs, end_iova);
+      tu_cs_emit_qw(cs, 0xffffffffffffffffull);
+   }
+}
+
+static void
+emit_deferred_oq_accum(const struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+                       bool wait_per_slot)
+{
+   util_dynarray_foreach (&cmd->deferred_oq_iovas, uint64_t, slot_ptr) {
+      if (wait_per_slot)
+         emit_occlusion_query_wait_and_accum(cs, *slot_ptr);
+      else
+         emit_occlusion_query_accum(cs, *slot_ptr);
+   }
+}
+
 /* Resume counting samples into the occlusion query slot at slot_iova: the
  * begin half of a ZPASS_DONE event pair, which emit_occlusion_query_pause()
  * closes and adds to the slot's result. The pair is emitted around draws that
@@ -1115,15 +1211,7 @@ emit_occlusion_query_resume(struct tu_cmd_buffer *cmdbuf,
                    A6XX_RB_SAMPLE_COUNTER_CNTL(.copy = true));
 
    if (!cmdbuf->device->physical_device->info->props.has_event_write_sample_count) {
-      tu_cs_emit_regs(cs,
-                        A6XX_RB_SAMPLE_COUNTER_BASE(.qword = begin_iova));
-      tu_cs_emit_pkt7(cs, CP_EVENT_WRITE, 1);
-      tu_cs_emit(cs, ZPASS_DONE);
-      if (CHIP == A7XX) {
-         /* Copied from blob's cmdstream, not sure why it is done. */
-         tu_cs_emit_pkt7(cs, CP_EVENT_WRITE, 1);
-         tu_cs_emit(cs, CCU_CLEAN_DEPTH);
-      }
+      emit_zpass_done<CHIP>(cs, begin_iova);
    } else {
       tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 3);
       tu_cs_emit(cs, CP_EVENT_WRITE7_0(.event = ZPASS_DONE,
@@ -1162,8 +1250,15 @@ emit_begin_occlusion_query(struct tu_cmd_buffer *cmdbuf,
    cmdbuf->state.dirty |= TU_CMD_DIRTY_DISABLE_FS | TU_CMD_DIRTY_LRZ;
 
    if (cmdbuf->state.pass) {
+      bool defer = can_defer_occlusion_query(cmdbuf);
+      if (defer) {
+         tu_cond_exec_start(&cmdbuf->draw_cs,
+                            CP_COND_REG_EXEC_0_MODE(RENDER_MODE) | CP_COND_REG_EXEC_0_GMEM | CP_COND_REG_EXEC_0_SYSMEM);
+      }
       emit_occlusion_query_resume<CHIP>(cmdbuf, &cmdbuf->draw_cs,
                                         occlusion_query_slot_iova(pool, query));
+      if (defer)
+         tu_cond_exec_end(&cmdbuf->draw_cs);
    } else {
       cmdbuf->state.outside_occlusion_query_pool = pool;
       cmdbuf->state.outside_occlusion_query = query;
@@ -1201,14 +1296,15 @@ emit_begin_stat_query(struct tu_cmd_buffer *cmdbuf,
          /* We need the predicate for determining whether to enable CB, so set
           * it for both BR and BV.
           */
-         if (!cmdbuf->state.pass) {
+         bool sync_bv = !cmdbuf->state.pass && cmdbuf->device->physical_device->info->props.has_bv;
+         if (sync_bv) {
             tu_cs_emit_pkt7(cs, CP_THREAD_CONTROL, 1);
             tu_cs_emit(cs, CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BOTH));
          }
          tu7_set_pred_mask(cs, (1u << TU_PREDICATE_VTX_STATS_RUNNING) |
                                (1u << TU_PREDICATE_VTX_STATS_NOT_RUNNING),
                                (1u << TU_PREDICATE_VTX_STATS_RUNNING));
-         if (!cmdbuf->state.pass) {
+         if (sync_bv) {
             tu7_set_thread_br_patchpoint(cmdbuf, cs, false);
          }
       } else {
@@ -1471,6 +1567,9 @@ tu_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
    assert(query < pool->size);
 
+   if (cmdbuf->state.pass)
+      cmdbuf->state.rp.disable_ib2_skipping = true;
+
    switch (pool->vk.query_type) {
    case VK_QUERY_TYPE_OCCLUSION:
       /* In freedreno, there is no implementation difference between
@@ -1523,7 +1622,6 @@ emit_occlusion_query_pause(struct tu_cmd_buffer *cmdbuf,
     *       slot->result.
     */
    uint64_t begin_iova = slot_iova + offsetof(struct occlusion_query_slot, begin);
-   uint64_t result_iova = slot_iova + offsetof(struct occlusion_query_slot, result);
    uint64_t end_iova = slot_iova + offsetof(struct occlusion_query_slot, end);
 
    if (!cmdbuf->device->physical_device->info->props.has_event_write_sample_count) {
@@ -1538,31 +1636,8 @@ emit_occlusion_query_pause(struct tu_cmd_buffer *cmdbuf,
                    A6XX_RB_SAMPLE_COUNTER_CNTL(.copy = true));
 
    if (!cmdbuf->device->physical_device->info->props.has_event_write_sample_count) {
-      tu_cs_emit_regs(cs,
-                        A6XX_RB_SAMPLE_COUNTER_BASE(.qword = end_iova));
-      tu_cs_emit_pkt7(cs, CP_EVENT_WRITE, 1);
-      tu_cs_emit(cs, ZPASS_DONE);
-      if (CHIP == A7XX) {
-         /* Copied from blob's cmdstream, not sure why it is done. */
-         tu_cs_emit_pkt7(cs, CP_EVENT_WRITE, 1);
-         tu_cs_emit(cs, CCU_CLEAN_DEPTH);
-      }
-
-      tu_cs_emit_pkt7(cs, CP_WAIT_REG_MEM, 6);
-      tu_cs_emit(cs, CP_WAIT_REG_MEM_0_FUNCTION(WRITE_NE) |
-                     CP_WAIT_REG_MEM_0_POLL(POLL_MEMORY));
-      tu_cs_emit_qw(cs, end_iova);
-      tu_cs_emit(cs, CP_WAIT_REG_MEM_3_REF(0xffffffff));
-      tu_cs_emit(cs, CP_WAIT_REG_MEM_4_MASK(~0));
-      tu_cs_emit(cs, CP_WAIT_REG_MEM_5_DELAY_LOOP_CYCLES(16));
-
-      /* result (dst) = result (srcA) + end (srcB) - begin (srcC) */
-      tu_cs_emit_pkt7(cs, CP_MEM_TO_MEM, 9);
-      tu_cs_emit(cs, CP_MEM_TO_MEM_0_DOUBLE | CP_MEM_TO_MEM_0_NEG_C);
-      tu_cs_emit_qw(cs, result_iova);
-      tu_cs_emit_qw(cs, result_iova);
-      tu_cs_emit_qw(cs, end_iova);
-      tu_cs_emit_qw(cs, begin_iova);
+      emit_zpass_done<CHIP>(cs, end_iova);
+      emit_occlusion_query_wait_and_accum(cs, slot_iova);
 
       tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
    } else {
@@ -1592,8 +1667,24 @@ emit_end_occlusion_query(struct tu_cmd_buffer *cmdbuf,
     */
    struct tu_cs *cs = &cmdbuf->cs;
    if (cmdbuf->state.pass) {
-      emit_occlusion_query_pause<CHIP>(cmdbuf, &cmdbuf->draw_cs,
-                                       occlusion_query_slot_iova(pool, query));
+      uint64_t slot_iova = occlusion_query_slot_iova(pool, query);
+      if (can_defer_occlusion_query(cmdbuf)) {
+         /* Emit only the asynchronous ZPASS_DONE write into slot->end here.
+          * Waiting (one RB_DONE_TS barrier on A7XX+, or batched per-slot
+          * sentinels on A6XX) and all (end - begin) accumulations run after
+          * draw_cs finishes so CP does not stall on every individual query.
+          */
+         struct tu_cs *draw_cs = &cmdbuf->draw_cs;
+         uint64_t end_iova = slot_iova + offsetof(struct occlusion_query_slot, end);
+         tu_cond_exec_start(draw_cs,
+                            CP_COND_REG_EXEC_0_MODE(RENDER_MODE) | CP_COND_REG_EXEC_0_GMEM | CP_COND_REG_EXEC_0_SYSMEM);
+         tu_cs_emit_regs(draw_cs, A6XX_RB_SAMPLE_COUNTER_CNTL(.copy = true));
+         emit_zpass_done<CHIP>(draw_cs, end_iova);
+         tu_cond_exec_end(draw_cs);
+         util_dynarray_append(&cmdbuf->deferred_oq_iovas, slot_iova);
+      } else {
+         emit_occlusion_query_pause<CHIP>(cmdbuf, &cmdbuf->draw_cs, slot_iova);
+      }
 
       /* Technically, queries should be tracked per-subpass, but here we track
        * at the render pass level to simply the code a bit. This is safe
@@ -1679,6 +1770,41 @@ template <chip CHIP>
 void
 tu_occlusion_query_render_begin(struct tu_cmd_buffer *cmd)
 {
+   cmd->deferred_oq_arm_entry = {};
+   cmd->deferred_oq_accum_entry = {};
+   uint32_t deferred_count = util_dynarray_num_elements(&cmd->deferred_oq_iovas, uint64_t);
+   if (deferred_count > 0) {
+      /* Share the deferred accumulation IB2 (and, on A6XX, the sentinel-arming
+       * IB2) across every tile in GMEM mode. Queries cannot be reset inside a
+       * render pass, so every deferred slot is distinct and A6XX sentinels can
+       * be armed up front behind a single CP_WAIT_MEM_WRITES. On A7XX+,
+       * tu_occlusion_query_draws_end waits once with RB_DONE_TS instead. On
+       * allocation failure, sub_cs records the error for vkEndCommandBuffer
+       * and the draw hooks skip emitting the IB2s.
+       */
+      constexpr bool use_rb_done = CHIP >= A7XX;
+      struct tu_cs_entry arm_entry = {};
+      if (!use_rb_done) {
+         struct tu_cs arm_cs;
+         if (tu_cs_begin_sub_stream(&cmd->sub_cs, deferred_count * TU_DEFERRED_OQ_ARM_DWORDS,
+                                    &arm_cs) == VK_SUCCESS) {
+            emit_deferred_oq_arm(cmd, &arm_cs);
+            arm_entry = tu_cs_end_sub_stream(&cmd->sub_cs, &arm_cs);
+         }
+      }
+
+      const uint32_t accum_dwords =
+         use_rb_done ? TU_DEFERRED_OQ_ACCUM_DWORDS : TU_DEFERRED_OQ_WAIT_ACCUM_DWORDS;
+      struct tu_cs accum_cs;
+      if ((use_rb_done || arm_entry.size > 0) &&
+          tu_cs_begin_sub_stream(&cmd->sub_cs, deferred_count * accum_dwords,
+                                 &accum_cs) == VK_SUCCESS) {
+         emit_deferred_oq_accum(cmd, &accum_cs, !use_rb_done);
+         cmd->deferred_oq_arm_entry = arm_entry;
+         cmd->deferred_oq_accum_entry = tu_cs_end_sub_stream(&cmd->sub_cs, &accum_cs);
+      }
+   }
+
    /* A secondary command buffer that begins an occlusion query in this render
     * pass can't be executed while one is active
     * (VUID-vkCmdExecuteCommands-pCommandBuffers-00105), so nothing would read
@@ -1703,6 +1829,9 @@ void
 tu_occlusion_query_render_end(struct tu_cmd_buffer *cmd)
 {
    cmd->state.rendering_occlusion_query_iova = 0;
+   util_dynarray_clear(&cmd->deferred_oq_iovas);
+   cmd->deferred_oq_arm_entry = {};
+   cmd->deferred_oq_accum_entry = {};
 }
 TU_GENX(tu_occlusion_query_render_end);
 
@@ -1710,6 +1839,10 @@ template <chip CHIP>
 void
 tu_occlusion_query_draws_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
 {
+   if (cmd->deferred_oq_arm_entry.size > 0) {
+      tu_cs_emit_ib(cs, &cmd->deferred_oq_arm_entry);
+      tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+   }
    uint64_t iova = cmd->state.rendering_occlusion_query_iova;
    if (iova)
       emit_occlusion_query_resume<CHIP>(cmd, cs, iova);
@@ -1720,6 +1853,16 @@ template <chip CHIP>
 void
 tu_occlusion_query_draws_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
 {
+   if (cmd->deferred_oq_accum_entry.size > 0) {
+      /* On A7XX+, a single RB_DONE_TS barrier orders all preceding ZPASS_DONE
+       * writes before the batched CP_MEM_TO_MEM accumulations, avoiding
+       * per-slot sentinel writes and memory polls.
+       */
+      if constexpr (CHIP >= A7XX)
+         tu7_wait_for_rb_done(cs, CP_SET_THREAD_BR, true);
+      tu_cs_emit_ib(cs, &cmd->deferred_oq_accum_entry);
+      tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+   }
    uint64_t iova = cmd->state.rendering_occlusion_query_iova;
    if (iova)
       emit_occlusion_query_pause<CHIP>(cmd, cs, iova);
@@ -2244,6 +2387,9 @@ tu_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
    assert(query < pool->size);
 
+   if (cmdbuf->state.pass)
+      cmdbuf->state.rp.disable_ib2_skipping = true;
+
    switch (pool->vk.query_type) {
    case VK_QUERY_TYPE_OCCLUSION:
       emit_end_occlusion_query<CHIP>(cmdbuf, pool, query);
@@ -2290,6 +2436,8 @@ tu_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
     * better we can do, and this seems to be what the blob does too.
     */
    struct tu_cs *cs = cmd->state.pass ? &cmd->draw_cs : &cmd->cs;
+   if (cmd->state.pass)
+      cmd->state.rp.disable_ib2_skipping = true;
 
    /* Stages that will already have been executed by the time the CP executes
     * the REG_TO_MEM. DrawIndirect parameters are read by the CP, so the draw

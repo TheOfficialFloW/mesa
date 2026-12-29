@@ -57,11 +57,18 @@ tu_emit_resolve_group(struct tu_cmd_buffer *cmd,
                            struct tu_cs *cs,
                            struct tu_resolve_group *resolve_group);
 
+enum tu_sysmem_clear_flags {
+   TU_SYSMEM_CLEAR_COLOR = 1 << 0,
+   TU_SYSMEM_CLEAR_DS = 1 << 1,
+   TU_SYSMEM_CLEAR_UBWC_FLAG = 1 << 2,
+};
+
 template <chip CHIP>
-void
+uint32_t
 tu_clear_sysmem_attachment(struct tu_cmd_buffer *cmd,
                            struct tu_cs *cs,
-                           uint32_t a);
+                           uint32_t a,
+                           uint32_t *pre_flushed_ccu);
 
 template <chip CHIP>
 void

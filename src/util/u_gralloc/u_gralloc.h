@@ -78,6 +78,10 @@ int u_gralloc_get_buffer_color_info(
 int u_gralloc_get_front_rendering_usage(struct u_gralloc *gralloc,
                                         uint64_t *out_usage);
 
+int u_gralloc_get_modifier_usage(struct u_gralloc *gralloc,
+                                uint64_t modifier,
+                                uint64_t *out_usage);
+
 int u_gralloc_get_type(struct u_gralloc *gralloc);
 
 #ifdef __cplusplus

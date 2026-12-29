@@ -541,6 +541,11 @@ struct fd_dev_info {
        */
       bool has_implicit_fragface_fragcoord_ij_linear;
 
+      /* Whether FragCoord.xy alone works without forcing ij_linear_pixel,
+       * while FragFace and FragCoord.zw still require it.
+       */
+      bool has_implicit_fragcoord_xy_ij_linear;
+
       uint32_t max_texel_buffer_range_elements;
       uint32_t max_storage_buffer_range_bytes;
 
@@ -588,6 +593,39 @@ struct fd_dev_info {
        */
       bool has_fsr_attachment_tile_mode;
 
+      /* On a7xx gen1 a dummy prefetch sam in a non-fragment shader preamble
+       * may cause intermittent GPU faults. Keep resinfo and ldc prefetches
+       * enabled for SSBO/image/UBO descriptors.
+       */
+      bool non_fs_sam_prefetch_quirk;
+
+      /* On a7xx gen1 alias.tex gives wrong results when an alias group
+       * partially reuses the GPRs of its own sources.
+       */
+      bool alias_tex_no_gpr_reuse_quirk;
+
+      /* Whether vector cat3 instructions reading both src0 and src2 from the
+       * constant/shared broadcast port run at reduced throughput.
+       */
+      bool avoid_cat3_dual_const;
+
+      /* Whether to prefer doubled threadsize for shaders without memory latency
+       * to hide and down to 3 * wave_granularity waves (instead of 4) when
+       * there is latency to hide.
+       */
+      bool prefer_double_threadsize;
+
+      /* Whether ZPASS_DONE without has_event_write_sample_count should be
+       * followed by CCU_CLEAN_DEPTH on a7xx gen1.
+       */
+      bool zpass_done_needs_ccu_clean_depth;
+
+      /* Whether to skip FS initial texture prefetch on shaders that use
+       * discard, where combining initial texture loads with early preambles
+       * and alpha-tested draws reduces throughput on FD710.
+       */
+      bool avoid_discard_tex_prefetch;
+
       /* Whether SUBPASS_FENCE can be used as a lighter-weight GMEM-only
        * UCHE invalidate and slice-local wait for by-region barriers.
        */
@@ -619,6 +657,10 @@ struct fd_dev_info {
        * of dst_type
        */
       bool QCTDD06363318_movs_half : 1;
+      /* Control flow in the early preamble may cause corruptions, e.g. with
+       * several back-to-back draws using the same VS.
+       */
+      bool QCTDD07073560_no_ep_branch : 1;
       /* alias.tex gives wrong results when a tex instruction has a half and
        * a full alias register with the same number, e.g. hr40.x and r40.x.
        */

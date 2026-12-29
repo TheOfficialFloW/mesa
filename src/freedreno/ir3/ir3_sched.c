@@ -211,8 +211,12 @@ is_outstanding_sy(struct ir3_instruction *instr, struct ir3_instruction *use,
    /* The sched node is only valid within the same block, we cannot
     * really say anything about src's from other blocks
     */
-   if (instr->block != ctx->block)
+   if (instr->block != ctx->block) {
+      if (instr->opc == OPC_META_TEX_PREFETCH &&
+          ctx->first_outstanding_sy_index > 0)
+         return false;
       return true;
+   }
 
    struct ir3_sched_node *n = instr->data;
    return n->sy_index >= ctx->first_outstanding_sy_index;
@@ -1257,6 +1261,20 @@ sched_block(struct ir3_sched_ctx *ctx, struct ir3_block *block)
    ctx->ss_delay = 0;
    ctx->sy_index = ctx->first_outstanding_sy_index = 0;
    ctx->ss_index = ctx->first_outstanding_ss_index = 0;
+
+   if (block == ir3_after_preamble(ctx->ir) && ir3_has_preamble(ctx->ir)) {
+      /* Seed sy_delay and sy_index for FS texture prefetches parked in the
+       * start block before the preamble.
+       */
+      struct ir3_block *start = ir3_start_block(ctx->ir);
+      foreach_instr (instr, &start->instr_list) {
+         if (instr->opc == OPC_META_TEX_PREFETCH) {
+            ctx->sy_delay =
+               MAX2(ctx->sy_delay, (int)soft_sy_delay(instr, ctx->ir));
+            ctx->sy_index++;
+         }
+      }
+   }
 
    /* The terminator has to stay at the end. Instead of trying to set up
     * dependencies to achieve this, it's easier to just remove it now and add it

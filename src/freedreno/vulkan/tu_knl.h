@@ -139,6 +139,10 @@ struct tu_knl {
                                                 uint64_t *max_deviation);
    int (*device_get_suspend_count)(struct tu_device *dev, uint64_t *suspend_count);
    VkResult (*device_check_status)(struct tu_device *dev);
+   /* Optional. Queries per-context GPU fault information for VK_EXT_device_fault. */
+   VkResult (*device_get_fault_info)(struct tu_device *dev,
+                                     VkDeviceFaultCountsEXT *counts,
+                                     VkDeviceFaultInfoEXT *info);
    void (*device_trace_submission_complete)(struct tu_device *dev,
                                             struct tu_u_trace_submission_data *u_trace_submission_data);
    int (*submitqueue_new)(struct tu_device *dev, struct tu_queue *queue);
@@ -156,6 +160,9 @@ struct tu_knl {
    int (*bo_export_dmabuf)(struct tu_device *dev, struct tu_bo *bo);
    VkResult (*bo_alloc_lazy)(struct tu_device *dev, struct tu_bo *bo);
    VkResult (*bo_map)(struct tu_device *dev, struct tu_bo *bo, void *placed_addr);
+   void (*bo_sync_cache)(struct tu_device *dev, struct tu_bo *bo,
+                         VkDeviceSize offset, VkDeviceSize size,
+                         enum tu_mem_sync_op op);
    void (*bo_allow_dump)(struct tu_device *dev, struct tu_bo *bo);
    void (*bo_finish)(struct tu_device *dev, struct tu_bo *bo);
    void (*bo_set_metadata)(struct tu_device *dev, struct tu_bo *bo,

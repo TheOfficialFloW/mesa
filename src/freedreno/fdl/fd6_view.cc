@@ -45,6 +45,7 @@ fdl6_format_swiz(enum pipe_format format, bool has_z24uint_s8uint,
    case PIPE_FORMAT_B8G8_R8G8_UNORM:
    case PIPE_FORMAT_G8_B8R8_420_UNORM:
    case PIPE_FORMAT_G8_B8_R8_420_UNORM:
+   case PIPE_FORMAT_X6G10_X6B10X6R10_420_UNORM:
       /* These formats are currently only used for Vulkan, and border colors
        * aren't allowed on these formats in Vulkan because, from the
        * description of VkImageViewCreateInfo:
@@ -240,8 +241,7 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
       fd6_texture_swap(args->format, (enum a6xx_tile_mode)layout->tile_mode, layout->is_mutable);
    enum a6xx_tile_mode tile_mode = (enum a6xx_tile_mode)fdl_tile_mode(layout, args->base_miplevel);
 
-   if (ubwc_enabled && util_format_is_yuv(args->format) &&
-       util_format_get_num_planes(args->format) == 2) {
+   if (ubwc_enabled && texture_format == FMT6_NV12_4R) {
       texture_format = FMT6_R8_G8B8_2PLANE_420_UNORM;
    }
 
@@ -280,6 +280,8 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
 
    bool is_mutable = layout->is_mutable && tile_mode == TILE6_3;
 
+   assert(CHIP == A7XX || !args->astc_decode_unorm8);
+
    if (CHIP <= A7XX) {
       view->descriptor[0] =
          A6XX_TEX_MEMOBJ_0_TILE_MODE(tile_mode) |
@@ -298,7 +300,10 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
          A6XX_TEX_MEMOBJ_2_TYPE(fdl6_tex_type(args->type, false));
       view->descriptor[3] = A6XX_TEX_MEMOBJ_3_ARRAY_PITCH(layer_size);
       view->descriptor[4] = base_addr[0];
-      view->descriptor[5] = (base_addr[0] >> 32) | A6XX_TEX_MEMOBJ_5_DEPTH(depth);
+      view->descriptor[5] = (base_addr[0] >> 32) |
+                            A6XX_TEX_MEMOBJ_5_DEPTH(depth) |
+                            COND(CHIP == A7XX && args->astc_decode_unorm8,
+                                 A6XX_TEX_MEMOBJ_5_ASTC_DECODE_UNORM8);
       if (args->filter_width) {
          view->descriptor[6] = A6XX_TEX_MEMOBJ_6_LOG2_PHASES(
                                   util_logbase2_ceil(args->filter_num_phases) / 2) |

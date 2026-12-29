@@ -387,6 +387,10 @@ static const struct fd6_format formats[PIPE_FORMAT_COUNT] = {
    _T_(G8_B8R8_420_UNORM, R8_G8B8_2PLANE_420_UNORM, WZYX), /* Vulkan NV12 */
    _T_(G8_B8_R8_420_UNORM, R8_G8_B8_3PLANE_420_UNORM, WZYX),
    _T_(X6R10_X6G10X6B10_420_UNORM, P010, WZYX), /* Gallium P010 */
+   _T_(X6G10_X6B10X6R10_420_UNORM, P010, WZYX), /* Vulkan P010 */
+   /* Individual P010 plane formats used for A2D raw copies of P010 images. */
+   _TC(X6R10_UNORM, P010_Y, WZYX),
+   _TC(X6R10X6G10_UNORM, P010_UV, WZYX),
 };
 /* clang-format on */
 
@@ -455,6 +459,11 @@ bool
 fd6_texture_format_supported(const struct fd_dev_info *info, enum pipe_format format,
                              enum a6xx_tile_mode tile_mode, bool is_mutable)
 {
+   /* Only in the table for A2D raw copies of P010 planes, not standalone. */
+   if (format == PIPE_FORMAT_X6R10_UNORM ||
+       format == PIPE_FORMAT_X6R10X6G10_UNORM)
+      return false;
+
    if (!info->props.has_astc_hdr) {
       /* ASTC HDR formats are removed */
       switch (format) {
@@ -539,6 +548,10 @@ bool
 fd6_color_format_supported(const struct fd_dev_info *info, enum pipe_format format,
                              enum a6xx_tile_mode tile_mode)
 {
+   /* Only in the table for A2D raw copies of P010 planes, not standalone. */
+   if (format == PIPE_FORMAT_X6R10_UNORM ||
+       format == PIPE_FORMAT_X6R10X6G10_UNORM)
+      return false;
    if (info->chip < 7 && format == PIPE_FORMAT_R9G9B9E5_FLOAT)
       return false;
    return fd6_color_format(format, tile_mode) != FMT6_NONE;

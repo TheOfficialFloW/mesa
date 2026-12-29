@@ -150,6 +150,17 @@ u_gralloc_get_front_rendering_usage(struct u_gralloc *gralloc,
 }
 
 int
+u_gralloc_get_modifier_usage(struct u_gralloc *gralloc,
+                            uint64_t modifier,
+                            uint64_t *out_usage)
+{
+   if (!gralloc->ops.get_modifier_usage)
+      return -ENOTSUP;
+
+   return gralloc->ops.get_modifier_usage(gralloc, modifier, out_usage);
+}
+
+int
 u_gralloc_get_type(struct u_gralloc *gralloc)
 {
    return gralloc->type;

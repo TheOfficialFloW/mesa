@@ -3280,7 +3280,53 @@ tu_emit_disable_fs(struct tu_disable_fs *disable_fs,
    disable_fs->valid = true;
 }
 
-/* Return true if the blend state reads the color attachments. */
+static bool
+tu_blend_factor_reads_dst(VkBlendFactor factor, bool is_alpha)
+{
+   switch (factor) {
+   case VK_BLEND_FACTOR_DST_COLOR:
+   case VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR:
+   case VK_BLEND_FACTOR_DST_ALPHA:
+   case VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA:
+      return true;
+   case VK_BLEND_FACTOR_SRC_ALPHA_SATURATE:
+      /* RGB uses min(As, 1 - Ad); alpha factor is always 1. */
+      return !is_alpha;
+   default:
+      return false;
+   }
+}
+
+static bool
+tu_blend_eq_reads_dst(VkBlendOp op, VkBlendFactor src, VkBlendFactor dst, bool is_alpha)
+{
+   switch (op) {
+   case VK_BLEND_OP_ADD:
+   case VK_BLEND_OP_SUBTRACT:
+   case VK_BLEND_OP_REVERSE_SUBTRACT:
+      return dst != VK_BLEND_FACTOR_ZERO || tu_blend_factor_reads_dst(src, is_alpha);
+   default:
+      return true;
+   }
+}
+
+static bool
+tu_blend_att_reads_dst(const struct vk_color_blend_attachment_state *att, unsigned mask)
+{
+   bool color_reads =
+      (mask & PIPE_MASK_RGB) &&
+      tu_blend_eq_reads_dst(static_cast<VkBlendOp>(att->color_blend_op),
+                            static_cast<VkBlendFactor>(att->src_color_blend_factor),
+                            static_cast<VkBlendFactor>(att->dst_color_blend_factor), false);
+   bool alpha_reads =
+      (mask & PIPE_MASK_A) &&
+      tu_blend_eq_reads_dst(static_cast<VkBlendOp>(att->alpha_blend_op),
+                            static_cast<VkBlendFactor>(att->src_alpha_blend_factor),
+                            static_cast<VkBlendFactor>(att->dst_alpha_blend_factor), true);
+   return color_reads || alpha_reads;
+}
+
+/* Return whether the blend state reads or partially writes color attachments. */
 static tu_lrz_blend_status
 tu6_calc_blend_lrz(const struct vk_color_blend_state *cb,
                    const struct vk_render_pass_state *rp)
@@ -3296,7 +3342,8 @@ tu6_calc_blend_lrz(const struct vk_color_blend_state *cb,
 
       total_color_attachments++;
       const struct vk_color_blend_attachment_state *att = &cb->attachments[i];
-      if ((cb->color_write_enables & (1u << i)) && att->write_mask != 0) {
+      unsigned mask = util_format_colormask(vk_format_description(rp->color_attachment_formats[i]));
+      if ((cb->color_write_enables & (1u << i)) && (att->write_mask & mask) != 0) {
          written_color_attachments++;
       }
    }
@@ -3307,20 +3354,19 @@ tu6_calc_blend_lrz(const struct vk_color_blend_state *cb,
    if (written_color_attachments == 0)
       return TU_LRZ_BLEND_ALL_COLOR_WRITES_SKIPPED;
 
-   if (written_color_attachments < cb->attachment_count)
+   if (written_color_attachments < total_color_attachments)
       return TU_LRZ_BLEND_READS_DEST_OR_PARTIAL_WRITE;
 
    for (unsigned i = 0; i < cb->attachment_count; i++) {
-      if (rp->color_attachment_formats[i] == VK_FORMAT_UNDEFINED)
+      VkFormat att_format = rp->color_attachment_formats[i];
+      if (att_format == VK_FORMAT_UNDEFINED)
          continue;
 
       const struct vk_color_blend_attachment_state *att = &cb->attachments[i];
-      if (att->blend_enable)
+      unsigned mask = util_format_colormask(vk_format_description(att_format));
+      if (att->blend_enable && !cb->logic_op_enable &&
+          tu_blend_att_reads_dst(att, mask & att->write_mask))
          return TU_LRZ_BLEND_READS_DEST_OR_PARTIAL_WRITE;
-      if (!(cb->color_write_enables & (1u << i)))
-         return TU_LRZ_BLEND_READS_DEST_OR_PARTIAL_WRITE;
-      unsigned mask =
-         MASK(vk_format_get_nr_components(rp->color_attachment_formats[i]));
       if ((att->write_mask & mask) != mask)
          return TU_LRZ_BLEND_READS_DEST_OR_PARTIAL_WRITE;
    }
@@ -3334,6 +3380,7 @@ static const enum mesa_vk_dynamic_graphics_state tu_blend_lrz_state[] = {
    MESA_VK_DYNAMIC_CB_ATTACHMENT_COUNT,
    MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES,
    MESA_VK_DYNAMIC_CB_BLEND_ENABLES,
+   MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS,
    MESA_VK_DYNAMIC_CB_WRITE_MASKS,
 };
 
@@ -3391,30 +3438,49 @@ tu6_emit_blend(struct tu_cs *cs,
       alpha_to_coverage_enable = false;
 
    uint32_t blend_enable_mask = 0;
+   uint32_t blend_reads_dest_mask = 0;
+   unsigned num_remapped_rts = 0;
    for (unsigned i = 0; i < cb->attachment_count; i++) {
-      if (!(cb->color_write_enables & (1u << i)) ||
-          cal->color_map[i] == MESA_VK_ATTACHMENT_UNUSED)
+      if (cal->color_map[i] == MESA_VK_ATTACHMENT_UNUSED)
+         continue;
+
+      VkFormat att_format = rp->color_attachment_formats[i];
+      if (att_format == VK_FORMAT_UNDEFINED)
+         continue;
+
+      unsigned remapped_idx = cal->color_map[i];
+      num_remapped_rts = MAX2(num_remapped_rts, remapped_idx + 1);
+
+      if (!(cb->color_write_enables & (1u << i)))
          continue;
 
       const struct vk_color_blend_attachment_state *att = &cb->attachments[i];
-      VkFormat att_format = rp->color_attachment_formats[i];
       bool is_float_or_srgb = vk_format_is_float(att_format) || vk_format_is_srgb(att_format);
 
       /* Logic op overrides any blending. Even when logic op is present, blending
        * should be kept disabled for any ops that don't read dst values or for
        * attachments of float or sRGB formats.
        */
-      if ((att->blend_enable && !cb->logic_op_enable) || (rop_reads_dst && !is_float_or_srgb)) {
-         blend_enable_mask |= 1u << cal->color_map[i];
+      if (att->blend_enable && !cb->logic_op_enable) {
+         blend_enable_mask |= 1u << remapped_idx;
+         /* Check both RGB and alpha equations regardless of write_mask so RB
+          * never sees an enabled blend equation referencing dst while
+          * blend_reads_dest is clear.
+          */
+         if (tu_blend_att_reads_dst(att, PIPE_MASK_RGBA))
+            blend_reads_dest_mask |= 1u << remapped_idx;
+      } else if (rop_reads_dst && !is_float_or_srgb) {
+         blend_enable_mask |= 1u << remapped_idx;
+         blend_reads_dest_mask |= 1u << remapped_idx;
       }
    }
 
-   /* This will emit a dummy RB_MRT_*_CONTROL below if alpha-to-coverage is
-    * enabled but there are no color attachments, in addition to changing
-    * *_FS_OUTPUT_CNTL1.
+   /* Emit a dummy RB_MRT_0_CONTROL below if alpha-to-coverage is enabled
+    * with no active color attachments, in addition to setting *_PS_MRT_CNTL.
     */
-   unsigned num_rts = alpha_to_coverage_enable ?
-      MAX2(cb->attachment_count, 1) : cb->attachment_count;
+   bool emit_dummy_mrt0 = alpha_to_coverage_enable && num_remapped_rts == 0;
+   if (emit_dummy_mrt0)
+      num_remapped_rts = 1;
 
    bool dual_src_blend = tu_blend_state_is_dual_src(cb);
 
@@ -3427,11 +3493,13 @@ tu6_emit_blend(struct tu_cs *cs,
                                           .alpha_to_one = alpha_to_one_enable));
    /* TODO: set A6XX_RB_BLEND_CNTL_INDEPENDENT_BLEND only when enabled?
     *
-    * We could also set blend_reads_dest more conservatively, but it didn't show
-    * performance wins in anholt's testing:
-    * https://gitlab.freedesktop.org/anholt/mesa/-/commits/tu-color-reads
+    * Only request destination reads when the active blend equation or logic op
+    * actually consumes dst. Besides avoiding redundant reads, leaving
+    * blend_reads_dest set for dst-factor ZERO causes RB to evaluate 0 * NaN or
+    * 0 * Inf as NaN on floating-point attachments instead of producing a
+    * destination-independent result.
     */
-   tu_cs_emit_regs(cs, A6XX_RB_BLEND_CNTL(.blend_reads_dest = blend_enable_mask,
+   tu_cs_emit_regs(cs, A6XX_RB_BLEND_CNTL(.blend_reads_dest = blend_reads_dest_mask,
                                           .independent_blend = true,
                                           .dual_color_in_enable =
                                              dual_src_blend,
@@ -3440,14 +3508,20 @@ tu6_emit_blend(struct tu_cs *cs,
                                           .alpha_to_one = alpha_to_one_enable,
                                           .sample_mask = sample_mask));
 
-   unsigned num_remapped_rts = 0;
+   unsigned num_rts = emit_dummy_mrt0 ? 1 : cb->attachment_count;
    for (unsigned i = 0; i < num_rts; i++) {
-      if (cal->color_map[i] == MESA_VK_ATTACHMENT_UNUSED)
-         continue;
-      unsigned remapped_idx = cal->color_map[i];
-      num_remapped_rts = MAX2(num_remapped_rts, remapped_idx + 1);
+      unsigned remapped_idx = 0;
+      if (!emit_dummy_mrt0) {
+         if (cal->color_map[i] == MESA_VK_ATTACHMENT_UNUSED)
+            continue;
+         remapped_idx = cal->color_map[i];
+         if (remapped_idx >= num_remapped_rts)
+            continue;
+      }
       const struct vk_color_blend_attachment_state *att = &cb->attachments[i];
-      if ((cb->color_write_enables & (1u << i)) && i < cb->attachment_count) {
+      if (!emit_dummy_mrt0 &&
+          rp->color_attachment_formats[i] != VK_FORMAT_UNDEFINED &&
+          (cb->color_write_enables & (1u << i))) {
          const enum a3xx_rb_blend_opcode color_op = tu6_blend_op(att->color_blend_op);
          const enum adreno_rb_blend_factor src_color_factor =
             tu6_blend_factor(static_cast<VkBlendFactor>(att->src_color_blend_factor));
@@ -3498,8 +3572,13 @@ tu6_emit_blend(struct tu_cs *cs,
          }
       }
    }
-   tu_cs_emit_regs(cs, A6XX_SP_PS_MRT_CNTL(.mrt = num_remapped_rts));
-   tu_cs_emit_regs(cs, A6XX_RB_PS_MRT_CNTL(.mrt = num_remapped_rts));
+   /* Dual-source blending routes src1 through FS output slot 1, so SP and RB
+    * need one extra MRT output slot enabled beyond the color attachment count.
+    */
+   unsigned num_ps_mrt =
+      (dual_src_blend && num_remapped_rts > 0) ? num_remapped_rts + 1 : num_remapped_rts;
+   tu_cs_emit_regs(cs, A6XX_SP_PS_MRT_CNTL(.mrt = num_ps_mrt));
+   tu_cs_emit_regs(cs, A6XX_RB_PS_MRT_CNTL(.mrt = num_ps_mrt));
 }
 
 static const enum mesa_vk_dynamic_graphics_state tu_blend_constants_state[] = {
@@ -3709,7 +3788,7 @@ tu6_emit_rast(struct tu_cs *cs,
 
    /* move to hw ctx init? */
    tu_cs_emit_regs(cs,
-                   GRAS_SU_POINT_MINMAX(CHIP, .min = 1.0f / 16.0f, .max = 4092.0f),
+                   GRAS_SU_POINT_MINMAX(CHIP, .min = 1.0f / 16.0f, .max = 4095.0f),
                    GRAS_SU_POINT_SIZE(CHIP, 1.0f));
 
    if (CHIP == A6XX && cs->device->physical_device->info->props.has_legacy_pipeline_shading_rate) {
@@ -4107,7 +4186,10 @@ tu_pipeline_builder_emit_state(struct tu_pipeline_builder *builder,
       BITSET_SET(pipeline_set, MESA_VK_DYNAMIC_CB_BLEND_ENABLES);
       BITSET_SET(pipeline_set, MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS);
       BITSET_SET(pipeline_set, MESA_VK_DYNAMIC_CB_WRITE_MASKS);
-      BITSET_SET(pipeline_set, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS);
+      /* Leave MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS unset so pipelines without
+       * color attachments do not overwrite live dynamic blend constants with
+       * zeroes from dummy_cb.
+       */
    }
    DRAW_STATE_COND(blend, TU_DYNAMIC_STATE_BLEND, attachments_valid, cb,
                    builder->graphics_state.cal,
@@ -4144,7 +4226,6 @@ tu_pipeline_builder_emit_state(struct tu_pipeline_builder *builder,
       BITSET_CLEAR(remove, MESA_VK_DYNAMIC_CB_BLEND_ENABLES);
       BITSET_CLEAR(remove, MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS);
       BITSET_CLEAR(remove, MESA_VK_DYNAMIC_CB_WRITE_MASKS);
-      BITSET_CLEAR(remove, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS);
    }
    DRAW_STATE_COND(rast, TU_DYNAMIC_STATE_RAST,
                    pipeline_contains_all_shader_state(pipeline) &&
@@ -4290,13 +4371,15 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
 {
    struct tu_cs cs;
    uint32_t dirty_draw_states = 0;
+   const uint32_t pipeline_draw_states = cmd->state.pipeline_draw_states;
+   const uint32_t force_dirty = cmd->state.dirty_dynamic_states;
 
 #define EMIT_STATE(name)                                                      \
    emit_draw_state(&cmd->vk.dynamic_graphics_state, tu_##name##_state,        \
                    ARRAY_SIZE(tu_##name##_state))
 #define DRAW_STATE_COND(name, id, extra_cond, ...)                            \
-   if ((EMIT_STATE(name) || (extra_cond)) &&                                  \
-       !(cmd->state.pipeline_draw_states & (1u << id))) {                     \
+   if (!(pipeline_draw_states & (1u << (id))) &&                              \
+       ((force_dirty & (1u << (id))) || EMIT_STATE(name) || (extra_cond))) {  \
       unsigned size = tu6_##name##_size<CHIP>(cmd->device, __VA_ARGS__);      \
       if (size > 0) {                                                         \
          tu_cs_begin_sub_stream(&cmd->sub_cs, size, &cs);                     \
@@ -4309,10 +4392,10 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
       dirty_draw_states |= (1u << id);                                        \
    }
 #define DRAW_STATE_FDM(name, id, ...)                                         \
-   if ((EMIT_STATE(name) || (cmd->state.dirty &                               \
-                             (TU_CMD_DIRTY_FDM |                              \
-                              TU_CMD_DIRTY_PER_VIEW_VIEWPORT))) &&            \
-       !(cmd->state.pipeline_draw_states & (1u << id))) {                     \
+   if (!(pipeline_draw_states & (1u << (id))) &&                              \
+       ((force_dirty & (1u << (id))) || EMIT_STATE(name) ||                   \
+        (cmd->state.dirty &                                                   \
+         (TU_CMD_DIRTY_FDM | TU_CMD_DIRTY_PER_VIEW_VIEWPORT)))) {             \
       if (cmd->state.has_fdm || cmd->state.per_layer_viewport) {              \
          tu_cs_set_writeable(&cmd->sub_cs, true);                             \
          tu6_emit_##name##_fdm<CHIP>(&cs, cmd, __VA_ARGS__);                  \
@@ -4358,10 +4441,18 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
                   &cmd->vk.dynamic_graphics_state.rs);
    DRAW_STATE_FDM(scissor, TU_DYNAMIC_STATE_SCISSOR,
                   &cmd->vk.dynamic_graphics_state.vp);
-   DRAW_STATE(sample_locations,
-              TU_DYNAMIC_STATE_SAMPLE_LOCATIONS,
-              cmd->vk.dynamic_graphics_state.ms.sample_locations_enable,
-              cmd->vk.dynamic_graphics_state.ms.sample_locations);
+   /* Skip emitting sample locations when enabled without valid locations set
+    * (for example, when force_dirty triggers on a rasterizer-discard pipeline);
+    * setting the locations later will mark the state dirty again.
+    */
+   if (!cmd->vk.dynamic_graphics_state.ms.sample_locations_enable ||
+       BITSET_TEST(cmd->vk.dynamic_graphics_state.set,
+                   MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS)) {
+      DRAW_STATE(sample_locations,
+                 TU_DYNAMIC_STATE_SAMPLE_LOCATIONS,
+                 cmd->vk.dynamic_graphics_state.ms.sample_locations_enable,
+                 cmd->vk.dynamic_graphics_state.ms.sample_locations);
+   }
    DRAW_STATE(depth_bias, TU_DYNAMIC_STATE_DEPTH_BIAS,
               &cmd->vk.dynamic_graphics_state.rs);
    DRAW_STATE_COND(blend, TU_DYNAMIC_STATE_BLEND,
@@ -4373,7 +4464,8 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
                    cmd->vk.dynamic_graphics_state.ms.alpha_to_one_enable,
                    cmd->vk.dynamic_graphics_state.ms.sample_mask);
    if (!cmd->state.pipeline_blend_lrz &&
-       (EMIT_STATE(blend_lrz) || (cmd->state.dirty & TU_CMD_DIRTY_SUBPASS))) {
+       (cmd->state.dirty_blend_lrz || EMIT_STATE(blend_lrz) ||
+        (cmd->state.dirty & TU_CMD_DIRTY_SUBPASS))) {
       tu_lrz_blend_status blend_status = tu6_calc_blend_lrz(
          &cmd->vk.dynamic_graphics_state.cb, &cmd->state.vk_rp);
       if (blend_status != cmd->state.lrz_blend_status) {
@@ -4382,7 +4474,8 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
       }
    }
    if (!cmd->state.pipeline_bandwidth &&
-       (EMIT_STATE(bandwidth) || (cmd->state.dirty & TU_CMD_DIRTY_SUBPASS)))
+       (cmd->state.dirty_bandwidth || EMIT_STATE(bandwidth) ||
+        (cmd->state.dirty & TU_CMD_DIRTY_SUBPASS)))
       tu_calc_bandwidth(&cmd->state.bandwidth, &cmd->vk.dynamic_graphics_state.cb,
                         &cmd->state.vk_rp);
 
@@ -4402,7 +4495,7 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
       }
    }
 
-   DRAW_STATE(blend_constants, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
+   DRAW_STATE(blend_constants, TU_DYNAMIC_STATE_BLEND_CONSTANTS,
               &cmd->vk.dynamic_graphics_state.cb);
 
    if (cmd->device->physical_device->info->props.has_attachment_shading_rate) {
@@ -4463,6 +4556,9 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
 #undef DRAW_STATE_COND
 #undef EMIT_STATE
 
+   cmd->state.dirty_dynamic_states = 0;
+   cmd->state.dirty_blend_lrz = false;
+   cmd->state.dirty_bandwidth = false;
    return dirty_draw_states;
 }
 TU_GENX(tu_emit_draw_state);

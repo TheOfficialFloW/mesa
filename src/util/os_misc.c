@@ -200,7 +200,6 @@ os_get_android_option(const char *name)
    const char *prefices[] =
    {
       "debug.",
-      "vendor.",
 #if ANDROID_API_LEVEL < 33
       /* Before Android T, non-prefixed sysprops were allowed */
       "",

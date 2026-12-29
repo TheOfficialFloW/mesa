@@ -47,12 +47,13 @@
  *   - (pre-a650) Using secondary command buffers;
  * LRZ WRITE is DISABLED until depth attachment is cleared when:
  *   - Depth Write + blending (color blend, logic ops, partial color mask, etc.);
- *   - Fragment may be killed by stencil;
+ *   - Fragment may be killed by stencil after a depth-dependent stencil write;
  * LRZ is disabled for CURRENT draw when:
  *   - Fragment shader side-effects (writing to SSBOs, atomic operations, etc);
  *   - Fragment shader writes depth or stencil;
- * LRZ WRITE is DISABLED (via LATE_Z) for CURRENT draw when:
- *   - Fragment may be via killed alpha-to-coverage, discard, sample coverage;
+ * LRZ WRITE is DISABLED for CURRENT draw when:
+ *   - Fragment may be killed by alpha-to-coverage, discard, sample coverage,
+ *     or stencil test (without an earlier depth-dependent stencil write);
  *
  * There is a documentation on LRZ rules in QCOM's driver:
  *  https://docs.qualcomm.com/bundle/publicresource/topics/80-78185-2/best_practices.html?product=1601111740035277#lrz-do-not-disable
@@ -202,6 +203,7 @@ static void
 tu_lrz_emit_force_disable_for_rp(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
 {
    cmd->state.rp.lrz_disable_for_next_rp = true;
+   cmd->state.rp.disable_ib2_skipping = true;
 
    if (CHIP >= A7XX) {
       const struct tu_reg_value reg = GRAS_SC_BIN_CNTL(CHIP, .force_lrz_dis = true);
@@ -251,9 +253,25 @@ tu_lrz_init_state(struct tu_cmd_buffer *cmd,
       (VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT);
    bool has_gpu_tracking =
       cmd->device->physical_device->info->props.has_lrz_dir_tracking;
+   bool has_lrz_feedback =
+      cmd->device->physical_device->info->props.has_lrz_feedback;
 
-   if (!has_gpu_tracking && (!clears_depth || cmd->state.resuming))
+   if (!has_gpu_tracking &&
+       (!clears_depth || cmd->state.resuming || cmd->state.suspending))
       return;
+
+   /* Without GPU direction tracking or LRZ feedback, LRZ is only populated
+    * during a hardware binning pass and never reused across render passes or
+    * enabled in secondaries. Skip it upfront when GMEM binning will not run.
+    */
+   if (!has_gpu_tracking && !has_lrz_feedback) {
+      const struct tu_tiling_config *tiling = cmd->state.tiling;
+      if (!tiling || !tiling->possible || cmd->state.rp.disable_gmem)
+         return;
+      if (!cmd->state.pass->has_fdm &&
+          !(tiling->vsc.binning_possible && tiling->vsc.binning_useful))
+         return;
+   }
 
    /* We need to always have an LRZ view just to disable it if there is a
     * depth attachment, there are any secondaries, and GPU tracking is
@@ -415,6 +433,7 @@ tu_lrz_begin_renderpass(struct tu_cmd_buffer *cmd)
 {
    const struct tu_render_pass *pass = cmd->state.pass;
 
+   util_dynarray_clear(&cmd->lrz_patchpoints);
    cmd->state.rp.lrz_write_disabled = false;
    cmd->state.rp.lrz_disable_reason = NULL;
    cmd->state.rp.lrz_disabled_at_draw = 0;
@@ -620,9 +639,28 @@ tu_lrz_clear(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    }
 }
 
+/* Zero previously emitted GRAS_LRZ_CNTL and RB_LRZ_CNTL value dwords in
+ * sub_cs so the render pass can skip a slow LRZ clear safely.
+ */
+template <chip CHIP>
+static void
+tu6_lrz_patch_disable(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+{
+   util_dynarray_foreach (&cmd->lrz_patchpoints, uint32_t *, dword_ptr) {
+      **dword_ptr = 0;
+   }
+   util_dynarray_clear(&cmd->lrz_patchpoints);
+   cmd->state.lrz.skipped = true;
+
+   tu6_write_lrz_cntl<CHIP>(cmd, cs, {});
+   tu_cs_emit_regs(cs, A6XX_RB_LRZ_CNTL(0));
+   tu6_emit_lrz_buffer<CHIP>(cs, NULL);
+}
+
 template <chip CHIP>
 void
-tu_lrz_tiling_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+tu_lrz_tiling_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+                    bool use_binning)
 {
    /* TODO: If lrz was never valid for the entire renderpass, we could exit
     * early here. Sometimes we know this ahead of time and null out
@@ -633,6 +671,17 @@ tu_lrz_tiling_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
       return;
 
    struct tu_lrz_state *lrz = &cmd->state.lrz;
+
+   /* On pre-A650 without LRZ feedback, skip the slow 2D LRZ clear when no
+    * binning pass runs or no draw enabled LRZ writes in this render pass.
+    */
+   if (CHIP == A6XX && !lrz->gpu_dir_tracking &&
+       !cmd->device->physical_device->info->props.has_lrz_feedback &&
+       !cmd->state.suspending &&
+       (!use_binning || !lrz->wrote || cmd->state.rp.drawcall_count == 0)) {
+      tu6_lrz_patch_disable<CHIP>(cmd, cs);
+      return;
+   }
 
    tu6_emit_lrz_buffer<CHIP>(cs, lrz->image_view->image);
 
@@ -650,7 +699,7 @@ tu_lrz_tiling_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    /* If CB is dynamically enabled, then this is executed on BV. Flip the
     * buffer BV is using.
     */
-   if (CHIP >= A7XX) {
+   if (CHIP >= A7XX && cmd->device->physical_device->info->props.has_bv) {
       tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(PRED_TEST) |
                              CP_COND_REG_EXEC_0_PRED_BIT(TU_PREDICATE_CB_ENABLED));
       tu_emit_event_write<CHIP>(cmd, cs, FD_LRZ_FLIP);
@@ -683,7 +732,7 @@ template <chip CHIP>
 void
 tu_lrz_after_bv(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
 {
-   if (CHIP < A7XX)
+   if (CHIP < A7XX || !cmd->device->physical_device->info->props.has_bv)
       return;
 
    /* BV and BR have different LRZ caches, so flush LRZ cache to be read by
@@ -713,8 +762,10 @@ template <chip CHIP>
 void
 tu_lrz_before_tiles(struct tu_cmd_buffer *cmd, struct tu_cs *cs, bool use_cb)
 {
-   if (CHIP < A7XX)
+   if (CHIP < A7XX || !cmd->device->physical_device->info->props.has_bv) {
+      assert(!use_cb);
       return;
+   }
 
    tu7_set_pred_bit(cs, TU_PREDICATE_FIRST_TILE, true);
 
@@ -779,12 +830,12 @@ tu_lrz_before_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
 {
    struct tu_lrz_state *lrz = &cmd->state.lrz;
 
-   if (!lrz->image_view) {
+   if (!lrz->image_view || lrz->skipped) {
       tu6_emit_lrz_buffer<CHIP>(cs, NULL);
    } else {
       tu6_emit_lrz_buffer<CHIP>(cs, lrz->image_view->image);
 
-      if (CHIP >= A7XX) {
+      if (CHIP >= A7XX && cmd->device->physical_device->info->props.has_bv) {
          /* If CB is dynamically enabled, then flip the buffer BR is using.
           * This pairs with the LRZ flip in tu_lrz_tiling_begin. FIRST_TILE is
           * cleared in tu_lrz_before_tiles().
@@ -884,6 +935,9 @@ template <chip CHIP>
 void
 tu_lrz_tiling_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
 {
+   if (cmd->state.lrz.skipped)
+      return;
+
    if (cmd->state.lrz.fast_clear || cmd->state.lrz.gpu_dir_tracking) {
       tu6_emit_lrz_buffer<CHIP>(cs, cmd->state.lrz.image_view->image);
 
@@ -937,12 +991,16 @@ void
 tu_lrz_sysmem_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
 {
    if (cmd->device->physical_device->info->props.has_lrz_feedback) {
-      tu_lrz_tiling_begin<CHIP>(cmd, cs);
+      tu_lrz_tiling_begin<CHIP>(cmd, cs, true);
       return;
    }
 
-   if (!cmd->state.lrz.image_view)
+   if (!cmd->state.lrz.image_view) {
+      tu6_write_lrz_cntl<CHIP>(cmd, cs, {});
+      tu_cs_emit_regs(cs, A6XX_RB_LRZ_CNTL(0));
+      tu6_emit_lrz_buffer<CHIP>(cs, NULL);
       return;
+   }
 
    /* Actually, LRZ buffer could be filled in sysmem, in theory to
     * be used in another renderpass, but the benefit is rather dubious.
@@ -955,6 +1013,12 @@ tu_lrz_sysmem_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
       /* Make sure depth view comparison will fail. */
       tu6_write_lrz_reg(cmd, cs,
          A6XX_GRAS_LRZ_VIEW_INFO(.dword = 0));
+   } else if (CHIP == A6XX && !cmd->state.suspending) {
+      /* LRZ writes are disabled in sysmem and LRZ is not reused across render
+       * passes without GPU direction tracking, so patch out emitted LRZ
+       * enables and skip the slow LRZ clear.
+       */
+      tu6_lrz_patch_disable<CHIP>(cmd, cs);
    } else {
       tu6_emit_lrz_buffer<CHIP>(cs, lrz->image_view->image);
 
@@ -975,6 +1039,11 @@ tu_lrz_sysmem_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
       tu_lrz_tiling_end<CHIP>(cmd, cs);
       return;
    }
+
+   if (CHIP == A6XX &&
+       !cmd->device->physical_device->info->props.has_lrz_dir_tracking &&
+       (!cmd->state.lrz.image_view || cmd->state.lrz.skipped))
+      return;
 
    tu_emit_event_write<CHIP>(cmd, &cmd->cs, FD_LRZ_FLUSH);
 }
@@ -1000,7 +1069,8 @@ tu_disable_lrz(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    /* Synchronize writes in BV with subsequent render passes against this
     * write in BR.
     */
-   if (CHIP >= A7XX) {
+   const bool has_bv = CHIP >= A7XX && cmd->device->physical_device->info->props.has_bv;
+   if (has_bv) {
       tu_cs_emit_pkt7(cs, CP_THREAD_CONTROL, 1);
       tu_cs_emit(cs, CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BOTH));
 
@@ -1030,7 +1100,7 @@ tu_disable_lrz(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    tu6_emit_lrz_buffer<CHIP>(cs, image);
    tu6_disable_lrz_via_depth_view<CHIP>(cmd, cs);
 
-   if (CHIP >= A7XX) {
+   if (has_bv) {
       tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 4);
       tu_cs_emit(cs, CP_EVENT_WRITE7_0_EVENT(DUMMY_EVENT) |
                      CP_EVENT_WRITE7_0_CLEAR_RENDER_RESOURCE |
@@ -1286,6 +1356,30 @@ tu_lrz_track_stencil_tag_state(struct tu_cmd_buffer *cmd, uint32_t a)
       tu_lrz_disable_write_for_rp(cmd, "stencil write based on depth test");
 }
 
+/* A fragment shader that writes depth in a declared direction keeps the
+ * early depth test when the compare op makes that direction safe: with a
+ * LESS layout under GREATER or GREATER_OR_EQUAL (or GREATER under LESS or
+ * LESS_OR_EQUAL), a fragment that fails with its interpolated depth also
+ * fails with the depth the shader writes. UNCHANGED is safe under any op.
+ */
+static bool
+tu_fs_depth_direction_allows_early_z(const struct tu_cmd_buffer *cmd, const struct tu_shader *fs, VkCompareOp op)
+{
+   if (cmd->device->instance->drirc.misc.ignore_frag_depth_direction)
+      return false;
+
+   switch (fs->variant->fs.depth_layout) {
+   case FRAG_DEPTH_LAYOUT_UNCHANGED:
+      return true;
+   case FRAG_DEPTH_LAYOUT_GREATER:
+      return op == VK_COMPARE_OP_LESS || op == VK_COMPARE_OP_LESS_OR_EQUAL;
+   case FRAG_DEPTH_LAYOUT_LESS:
+      return op == VK_COMPARE_OP_GREATER || op == VK_COMPARE_OP_GREATER_OR_EQUAL;
+   default:
+      return false;
+   }
+}
+
 template <chip CHIP>
 static struct __GRAS_LRZ_CNTL
 tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
@@ -1300,8 +1394,19 @@ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
 
    struct __GRAS_LRZ_CNTL gras_lrz_cntl = { 0 };
 
-   cmd->state.lrz.force_late_z =
-      fs->variant->writes_pos && !fs->variant->fs.early_fragment_tests;
+   /* Decided here, before the LRZ checks below, because the depth plane's
+    * z_mode uses it whether or not LRZ is valid (for example, when LRZ is
+    * disabled or invalidated). Require an active depth test and attachment so
+    * stencil-only draws do not inspect an unused compare op, and honor
+    * TU_LRZ_FORCE_DISABLE_LRZ consistently regardless of LRZ validity.
+    */
+   const bool fs_disables_lrz = (fs->fs.lrz.status & TU_LRZ_FORCE_DISABLE_LRZ) != 0;
+   const bool fs_writes_depth = fs->variant->writes_pos && !fs->variant->fs.early_fragment_tests;
+   const bool fs_depth_allows_early_z =
+      !fs_writes_depth ||
+      (z_test_enable && a != VK_ATTACHMENT_UNUSED && !fs_disables_lrz &&
+       tu_fs_depth_direction_allows_early_z(cmd, fs, depth_compare_op));
+   cmd->state.lrz.force_late_z = !fs_depth_allows_early_z;
 
    if (!cmd->state.lrz.valid) {
       return gras_lrz_cntl;
@@ -1348,45 +1453,26 @@ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
    /* What happens in FS could affect LRZ, e.g.: writes to gl_FragDepth or early
     * fragment tests.  We have to skip LRZ testing and updating, but as long as
     * the depth direction stayed the same we can continue with LRZ testing later.
-    */
-   bool disable_lrz_due_to_fs = fs->fs.lrz.status & TU_LRZ_FORCE_DISABLE_LRZ;
-
-   /* Specifying depth write direction in shader may help us. E.g.
+    *
+    * Specifying depth write direction in shader may help us. E.g.
     * If depth test is GREATER and FS specifies FRAG_DEPTH_LAYOUT_LESS
     * it means that LRZ won't kill any fragment that shouldn't be killed,
     * in other words, FS can only reduce the depth value which could
     * make fragment to NOT pass with GREATER depth test. We just have to
     * enable late Z test.
     */
-   if (!disable_lrz_due_to_fs && fs->variant->writes_pos &&
-       !fs->variant->fs.early_fragment_tests &&
-       !cmd->device->instance->drirc.misc.ignore_frag_depth_direction) {
-      if (fs->variant->fs.depth_layout == FRAG_DEPTH_LAYOUT_NONE ||
-          fs->variant->fs.depth_layout == FRAG_DEPTH_LAYOUT_ANY) {
-         disable_lrz_due_to_fs = true;
-      } else {
-         if (fs->variant->fs.depth_layout == FRAG_DEPTH_LAYOUT_GREATER) {
-            disable_lrz_due_to_fs =
-               depth_compare_op != VK_COMPARE_OP_LESS &&
-               depth_compare_op != VK_COMPARE_OP_LESS_OR_EQUAL;
-         } else if (fs->variant->fs.depth_layout == FRAG_DEPTH_LAYOUT_LESS) {
-            disable_lrz_due_to_fs =
-               depth_compare_op != VK_COMPARE_OP_GREATER &&
-               depth_compare_op != VK_COMPARE_OP_GREATER_OR_EQUAL;
-         }
-         /* FRAG_DEPTH_LAYOUT_UNCHANGED is always OK.*/
-      }
+   bool disable_lrz_due_to_fs = fs_disables_lrz || !fs_depth_allows_early_z;
 
-      cmd->state.lrz.force_late_z = disable_lrz_due_to_fs;
-   } else if (fs->variant->writes_pos && !fs->variant->fs.early_fragment_tests) {
-      disable_lrz_due_to_fs = true;
-      cmd->state.lrz.force_late_z = true;
-   } else {
-      cmd->state.lrz.force_late_z = false;
-   }
+   /* The binning pass does not execute the fragment shader, so a shader that
+    * may modify gl_FragDepth must not write its unmodified interpolated depth
+    * into LRZ even when its declared depth layout allows LRZ testing.
+    */
+   if (fs_writes_depth &&
+       fs->variant->fs.depth_layout != FRAG_DEPTH_LAYOUT_UNCHANGED)
+      gras_lrz_cntl.lrz_write = false;
 
    if (disable_lrz_due_to_fs) {
-      if (cmd->state.lrz.prev_direction != TU_LRZ_UNKNOWN || !cmd->state.lrz.gpu_dir_tracking) {
+      if (!z_write_enable || cmd->state.lrz.prev_direction != TU_LRZ_UNKNOWN || !cmd->state.lrz.gpu_dir_tracking) {
          perf_debug(cmd->device, "Skipping LRZ due to FS");
          temporary_disable_lrz = true;
       } else {
@@ -1475,7 +1561,8 @@ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
    if (z_write_enable && lrz_direction != TU_LRZ_UNKNOWN)
       cmd->state.lrz.prev_direction = lrz_direction;
 
-   if (cmd->vk.dynamic_graphics_state.ds.stencil.test_enable) {
+   if (cmd->vk.dynamic_graphics_state.ds.stencil.test_enable &&
+       vk_format_has_stencil(cmd->state.pass->attachments[a].format)) {
       bool frag_may_be_killed_by_stencil =
          !(cmd->vk.dynamic_graphics_state.ds.stencil.front.op.compare ==
               VK_COMPARE_OP_ALWAYS &&
@@ -1552,6 +1639,13 @@ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
       cmd->state.lrz.color_written_with_z_test = true;
    }
 
+   /* Binning-pass LRZ writes from later draws in the same render pass would
+    * otherwise cull fragments of an earlier draw while an occlusion query is
+    * active, undercounting samples that passed the depth test in draw order.
+    */
+   if (cmd->state.occlusion_query_may_be_running)
+      temporary_disable_lrz = true;
+
    tu_lrz_track_stencil_tag_state(cmd, a);
 
    if (cmd->state.rp.lrz_write_disabled)
@@ -1580,6 +1674,18 @@ tu6_emit_lrz(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    struct __GRAS_LRZ_CNTL gras_lrz_cntl = tu6_calculate_lrz_state<CHIP>(cmd, a);
 
    tu6_write_lrz_cntl<CHIP>(cmd, cs, gras_lrz_cntl);
+   uint32_t *gras_val = cs->cur - 1;
    tu_cs_emit_regs(cs, A6XX_RB_LRZ_CNTL(.enable = gras_lrz_cntl.enable));
+   uint32_t *rb_val = cs->cur - 1;
+
+   if (CHIP == A6XX && gras_lrz_cntl.enable &&
+       !cmd->state.lrz.gpu_dir_tracking &&
+       !cmd->device->physical_device->info->props.has_lrz_feedback &&
+       !cmd->state.suspending) {
+      util_dynarray_append(&cmd->lrz_patchpoints, gras_val);
+      util_dynarray_append(&cmd->lrz_patchpoints, rb_val);
+      if (gras_lrz_cntl.lrz_write)
+         cmd->state.lrz.wrote = true;
+   }
 }
 TU_GENX(tu6_emit_lrz);

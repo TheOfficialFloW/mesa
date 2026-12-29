@@ -939,22 +939,18 @@ vn_CreateSamplerYcbcrConversion(
    struct vn_device *dev = vn_device_from_handle(device);
    const VkAllocationCallbacks *alloc =
       pAllocator ? pAllocator : &dev->base.vk.alloc;
-   const VkExternalFormatANDROID *ext_info =
-      vk_find_struct_const(pCreateInfo->pNext, EXTERNAL_FORMAT_ANDROID);
+   const VkFormat external_format =
+      vk_android_get_external_format(pCreateInfo->pNext);
 
    VkSamplerYcbcrConversionCreateInfo local_info;
-   if (ext_info && ext_info->externalFormat) {
+   if (external_format != VK_FORMAT_UNDEFINED) {
       assert(pCreateInfo->format == VK_FORMAT_UNDEFINED);
 
       local_info = *pCreateInfo;
-      local_info.format = ext_info->externalFormat;
-      local_info.components.r = VK_COMPONENT_SWIZZLE_IDENTITY;
-      local_info.components.g = VK_COMPONENT_SWIZZLE_IDENTITY;
-      local_info.components.b = VK_COMPONENT_SWIZZLE_IDENTITY;
-      local_info.components.a = VK_COMPONENT_SWIZZLE_IDENTITY;
+      local_info.format = external_format;
+      local_info.components =
+         vk_android_get_external_format_components(pCreateInfo->pNext);
       pCreateInfo = &local_info;
-
-      assert(pCreateInfo->format != VK_FORMAT_UNDEFINED);
    }
 
    struct vn_sampler_ycbcr_conversion *conv =

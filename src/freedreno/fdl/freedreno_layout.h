@@ -352,9 +352,16 @@ void fdl6_get_ubwc_macrotile_size(const struct fdl_layout *layout,
 static inline bool
 fdl6_is_r8g8_layout(const struct fdl_layout *layout)
 {
-   return layout->cpp == 2 &&
-          util_format_get_nr_components(layout->format) == 2 &&
-          !layout->is_mutable;
+   const struct util_format_description *desc =
+      util_format_description(layout->format);
+
+   /* Exclude void-channel formats such as X6R10_UNORM, which also have
+    * cpp == 2 and nr_channels == 2.
+    */
+   return layout->cpp == 2 && !layout->is_mutable &&
+          desc->nr_channels == 2 &&
+          desc->channel[0].type != UTIL_FORMAT_TYPE_VOID &&
+          desc->channel[1].type != UTIL_FORMAT_TYPE_VOID;
 }
 
 enum fdl_view_type {
@@ -381,6 +388,7 @@ struct fdl_view_args {
    enum pipe_format format;
    enum fdl_view_type type;
    enum fdl_chroma_location chroma_offsets[2];
+   bool astc_decode_unorm8;
 
    uint32_t filter_width;
    uint32_t filter_height;
@@ -440,6 +448,7 @@ fdl6_format_swiz(enum pipe_format format, bool has_z24uint_s8uint,
 enum fdl_macrotile_mode {
    FDL_MACROTILE_4_CHANNEL,
    FDL_MACROTILE_8_CHANNEL,
+   FDL_MACROTILE_A610,
    /* Used internally by turnip */
    FDL_MACROTILE_INVALID = ~0,
 };

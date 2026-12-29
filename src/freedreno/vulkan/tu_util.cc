@@ -313,24 +313,29 @@ tu_tiling_config_update_tile_layout(struct tu_framebuffer *fb,
       tile_size.height =
          align(DIV_ROUND_UP(fb->height, tile_count.height), tile_align_h);
 
-      /* When using FDM, we need approximately square tiles to maintain
-       * proper density distribution across the framebuffer.
-       * Way to wide or tall tiles would distort the density mapping, causing
-       * areas intended for low density to receive higher density and vice
-       * versa.
+      /* Avoid degenerate skinny strip tiles (such as 256x16 or 256x32 when
+       * fb->width happens to divide by 256) which hurt perimeter-to-area
+       * ratio, UBWC macrotile locality, and rasterizer/setup efficiency.
+       * When FDM is enabled, enforce a strict 2:1 aspect bound; otherwise
+       * penalize > 2:1 aspect ratios on multi-row/multi-column targets so
+       * square or 2:1 tiles win unless only wide/tall layouts exist.
        */
-      uint32_t fdm_penalty = 0;
-      if (pass->has_fdm &&
-          (tile_size.width > tile_size.height * 2 ||
-           tile_size.height > tile_size.width * 2)) {
-         fdm_penalty = 1000;
+      uint32_t aspect_penalty = 0;
+      if (pass->has_fdm) {
+         if (tile_size.width > tile_size.height * 2 ||
+             tile_size.height > tile_size.width * 2) {
+            aspect_penalty = 1000;
+         }
+      } else if ((tile_count.height > 1 && tile_size.width > tile_size.height * 2) ||
+                 (tile_count.width > 1 && tile_size.height > tile_size.width * 2)) {
+         aspect_penalty = 128;
       }
 
       /* Pick the layout with the minimum number of bins (lowest CP overhead
        * and amount of cache flushing), but the most square tiles in the case
        * of a tie (likely highest cache locality).
        */
-      uint32_t total_tiles = tile_count.width * tile_count.height + fdm_penalty;
+      uint32_t total_tiles = tile_count.width * tile_count.height + aspect_penalty;
       if (total_tiles < best_tile_count ||
           (total_tiles == best_tile_count &&
            abs(static_cast<int>(tile_size.width - tile_size.height)) <

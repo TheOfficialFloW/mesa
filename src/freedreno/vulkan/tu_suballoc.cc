@@ -21,6 +21,7 @@
  */
 
 #include "tu_suballoc.h"
+#include "tu_device.h"
 
 /* Initializes a BO sub-allocator using refcounts on BOs.
  */
@@ -82,9 +83,9 @@ tu_suballoc_bo_alloc(struct tu_suballoc_bo *suballoc_bo,
 
    /* Allocate the new BO if we didn't have one cached. */
    if (!suballoc->bo) {
-      VkResult result = tu_bo_init_new(suballoc->dev, NULL,
-                                       &suballoc->bo, alloc_size,
-                                       suballoc->flags, suballoc->name);
+      VkResult result = tu_bo_init_new_cached(suballoc->dev, NULL,
+                                              &suballoc->bo, alloc_size,
+                                              suballoc->flags, suballoc->name);
       if (result != VK_SUCCESS)
          return result;
    }

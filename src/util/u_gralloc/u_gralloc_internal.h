@@ -23,6 +23,9 @@ struct u_gralloc_ops {
                                 struct u_gralloc_buffer_color_info *out);
    int (*get_front_rendering_usage)(struct u_gralloc *gralloc,
                                     uint64_t *out_usage);
+   int (*get_modifier_usage)(struct u_gralloc *gralloc,
+                             uint64_t modifier,
+                             uint64_t *out_usage);
    int (*destroy)(struct u_gralloc *gralloc);
 };
 
@@ -48,6 +51,9 @@ int get_fourcc_from_hal_format(int native);
 int bufferinfo_from_ycbcr(const struct android_ycbcr *ycbcr,
                           struct u_gralloc_buffer_handle *hnd,
                           struct u_gralloc_buffer_basic_info *out);
+void u_gralloc_fill_color_info(uint32_t dataspace,
+                               int64_t chroma_siting,
+                               struct u_gralloc_buffer_color_info *out);
 
 #ifdef __cplusplus
 }

@@ -153,20 +153,31 @@ get_pixel_offset(uint32_t x, uint32_t y)
 
 template<enum fdl_macrotile_mode macrotile_mode>
 static uint32_t
-block_x_xormask(uint32_t x, uint32_t cpp);
+block_x_xormask(uint32_t x, uint32_t cpp, uint32_t bank_mask);
 
 template<>
 uint32_t
-block_x_xormask<FDL_MACROTILE_4_CHANNEL>(uint32_t x, uint32_t cpp)
+block_x_xormask<FDL_MACROTILE_4_CHANNEL>(uint32_t x, uint32_t cpp,
+                                         uint32_t bank_mask)
 {
    return (((x & 1) * 0b111) ^ (cpp < 16 ? (x & 0b010) : 0) ^ ((x >> 1) << 3)) << 8;
 }
 
 template<>
 uint32_t
-block_x_xormask<FDL_MACROTILE_8_CHANNEL>(uint32_t x, uint32_t cpp)
+block_x_xormask<FDL_MACROTILE_8_CHANNEL>(uint32_t x, uint32_t cpp,
+                                         uint32_t bank_mask)
 {
    return (((x & 1) * 0b111) ^ (cpp < 16 ? (x & 0b110) : 0) ^ ((x >> 1) << 3)) << 8;
+}
+
+template<>
+uint32_t
+block_x_xormask<FDL_MACROTILE_A610>(uint32_t x, uint32_t cpp,
+                                    uint32_t bank_mask)
+{
+   return (((x & 1) * 0b111) ^ (cpp < 16 ? (x & 0b010) : 0) ^
+           ((x & bank_mask & 0b010) << 3) ^ ((x >> 1) << 3)) << 8;
 }
 
 template<enum fdl_macrotile_mode macrotile_mode>
@@ -191,6 +202,16 @@ block_y_xormask<FDL_MACROTILE_8_CHANNEL>(uint32_t y, uint32_t cpp,
 {
    return ((((y & 1) * 0b110) ^ (((y >> 1) & 1) * 0b011) ^
             (cpp < 16 ? (y & 0b100) : 0)) << 8) |
+      ((y & bank_mask) << bank_shift);
+}
+
+template<>
+uint32_t
+block_y_xormask<FDL_MACROTILE_A610>(uint32_t y, uint32_t cpp,
+                                    uint32_t bank_mask,
+                                    uint32_t bank_shift)
+{
+   return ((((y & 1) * 0b110) ^ (((y >> 1) & 1) * 0b011)) << 8) |
       ((y & bank_mask) << bank_shift);
 }
 
@@ -241,7 +262,16 @@ static uint32_t
 get_bank_mask(const struct fdl_layout *layout, unsigned miplevel,
               const struct fdl_ubwc_config *config)
 {
-   return fdl6_get_bank_mask(layout, miplevel, config) << 2;
+   uint32_t mask = fdl6_get_bank_mask(layout, miplevel, config) << 2;
+   if (config->macrotile_mode == FDL_MACROTILE_A610 && layout->cpp >= 4) {
+      uint32_t macrotile_width, macrotile_height;
+      fdl6_get_ubwc_macrotile_size(layout, &macrotile_width, &macrotile_height);
+      uint32_t macrotile_stride =
+         fdl_pitch(layout, miplevel) / (macrotile_width * layout->cpp);
+      if ((macrotile_stride & 1) == 0)
+         mask |= 0b10;
+   }
+   return mask;
 }
 
 static uint32_t
@@ -368,7 +398,7 @@ memcpy_small(uint32_t x_start, uint32_t y_start,
       uint32_t x_block = x_block_start;
       uint32_t x_pixel = x_pixel_start;
       uint32_t block_offset =
-         block_x_xormask<macrotile_mode>(x_block, cpp) ^ y_xormask;
+         block_x_xormask<macrotile_mode>(x_block, cpp, bank_mask) ^ y_xormask;
 
       char *tiled_line = tiled + y_pixel * cpp;
       char *linear_pixel = linear;
@@ -387,7 +417,7 @@ memcpy_small(uint32_t x_start, uint32_t y_start,
          if (x_pixel == 0) {
             x_block++;
             block_offset =
-               block_x_xormask<macrotile_mode>(x_block, cpp) ^ y_xormask;
+               block_x_xormask<macrotile_mode>(x_block, cpp, bank_mask) ^ y_xormask;
          }
       }
 
@@ -928,7 +958,7 @@ memcpy_large(uint32_t x_start, uint32_t y_start,
       for (unsigned x_block = x_aligned_start / block_width;
            x_block < x_aligned_end / block_width; x_block++) {
          uint32_t block_offset =
-            block_x_xormask<macrotile_mode>(x_block, cpp) ^ y_xormask;
+            block_x_xormask<macrotile_mode>(x_block, cpp, bank_mask) ^ y_xormask;
          copy_block(tiled_aligned + block_offset, linear_block, linear_pitch);
          linear_block += block_width * cpp;
       }
@@ -1006,6 +1036,11 @@ fdl6_memcpy_linear_to_tiled(uint32_t x_start, uint32_t y_start,
             linear_to_tiled_##case_cpp##cpp, FDL_MACROTILE_4_CHANNEL>(        \
             x_start, y_start, width, height, dst, (char *)src, src_pitch,     \
             macrotile_stride, bank_mask, bank_shift);                         \
+      } else if (config->macrotile_mode == FDL_MACROTILE_A610) {              \
+         memcpy_large<case_cpp, LINEAR_TO_TILED,                              \
+            linear_to_tiled_##case_cpp##cpp, FDL_MACROTILE_A610>(             \
+            x_start, y_start, width, height, dst, (char *)src, src_pitch,     \
+            macrotile_stride, bank_mask, bank_shift);                         \
       } else {                                                                \
          memcpy_large<case_cpp, LINEAR_TO_TILED,                              \
             linear_to_tiled_##case_cpp##cpp,  FDL_MACROTILE_8_CHANNEL>(       \
@@ -1070,6 +1105,11 @@ fdl6_memcpy_tiled_to_linear(uint32_t x_start, uint32_t y_start,
       if (config->macrotile_mode == FDL_MACROTILE_4_CHANNEL) {                \
          memcpy_large<case_cpp, TILED_TO_LINEAR,                              \
             tiled_to_linear_##case_cpp##cpp, FDL_MACROTILE_4_CHANNEL>(        \
+            x_start, y_start, width, height, (char *)src, dst, dst_pitch,     \
+            macrotile_stride, bank_mask, bank_shift);                         \
+      } else if (config->macrotile_mode == FDL_MACROTILE_A610) {              \
+         memcpy_large<case_cpp, TILED_TO_LINEAR,                              \
+            tiled_to_linear_##case_cpp##cpp, FDL_MACROTILE_A610>(             \
             x_start, y_start, width, height, (char *)src, dst, dst_pitch,     \
             macrotile_stride, bank_mask, bank_shift);                         \
       } else {                                                                \

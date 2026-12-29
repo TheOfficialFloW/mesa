@@ -43,6 +43,8 @@ struct vk_image;
 
 struct u_gralloc *vk_android_get_ugralloc(void);
 
+uint64_t vk_android_get_modifier_usage(uint64_t modifier);
+
 VkResult vk_android_import_anb(struct vk_device *device,
                                const VkImageCreateInfo *pCreateInfo,
                                const VkAllocationCallbacks *alloc,
@@ -69,6 +71,12 @@ static inline struct u_gralloc *
 vk_android_get_ugralloc(void)
 {
    return NULL;
+}
+
+static inline uint64_t
+vk_android_get_modifier_usage(uint64_t modifier)
+{
+   return 0;
 }
 
 static inline VkResult
@@ -137,6 +145,8 @@ bool vk_android_rp_attachment_has_external_format(
    const VkAttachmentDescription2 *desc);
 
 VkFormat vk_android_get_external_format(const void *pnext);
+VkComponentMapping
+vk_android_get_external_format_components(const void *pnext);
 
 bool vk_android_is_efr_rp(struct vk_device *device,
                           const VkRenderPassCreateInfo2 *info);
@@ -251,6 +261,18 @@ static inline VkFormat
 vk_android_get_external_format(const void *pnext)
 {
    return VK_FORMAT_UNDEFINED;
+}
+
+static inline VkComponentMapping
+vk_android_get_external_format_components(const void *pnext)
+{
+   VkComponentMapping mapping = {
+      VK_COMPONENT_SWIZZLE_IDENTITY,
+      VK_COMPONENT_SWIZZLE_IDENTITY,
+      VK_COMPONENT_SWIZZLE_IDENTITY,
+      VK_COMPONENT_SWIZZLE_IDENTITY,
+   };
+   return mapping;
 }
 
 static inline bool

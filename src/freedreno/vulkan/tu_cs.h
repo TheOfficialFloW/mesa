@@ -71,10 +71,29 @@ struct tu_draw_state {
    bool writeable;
 };
 
+/* Maximum BOs retained per tu_bo_array across tu_cs_reset(), including the
+ * active BO kept at index 0.
+ */
+#define TU_CS_MAX_KEPT_BOS 4
+
+/* A stream that keeps BOs it is not using trims them to the window's high-water
+ * mark after this many non-empty recordings in a row below kept_count.
+ */
+#define TU_CS_KEPT_BO_RECORDINGS 128
+
 struct tu_bo_array {
    struct tu_bo **bos;
+   /* BOs holding the current recording. */
    uint32_t bo_count;
+   /* BOs owned: the first bo_count in use, the rest kept from earlier
+    * recordings for tu_cs_add_bo() to hand out again.
+    */
+   uint32_t kept_count;
    uint32_t bo_capacity;
+   /* Recordings in a row that left kept BOs unused. */
+   uint32_t unused_recordings;
+   /* Highest bo_count observed during the current unused_recordings window. */
+   uint32_t high_water;
    uint32_t *start;
 };
 
@@ -249,10 +268,36 @@ void
 tu_cs_init_ib1(
    struct tu_cs *cs, struct tu_device *device, enum tu_cs_mode mode, uint32_t initial_size, const char *name);
 
-void
+/**
+ * Initialize a command stream as a wrapper to an external buffer.
+ * Only fields read in TU_CS_MODE_EXTERNAL (including the counts checked by
+ * tu_cs_reset) are initialized to avoid zeroing unused BO arrays and the
+ * cond_exec stack on every draw state.
+ */
+static inline void
 tu_cs_init_external(struct tu_cs *cs, struct tu_device *device,
                     uint32_t *start, uint32_t *end, uint64_t iova,
-                    bool writeable);
+                    bool writeable)
+{
+   cs->start = start;
+   cs->cur = start;
+   cs->reserved_end = start;
+   cs->end = end;
+   cs->name = NULL;
+   cs->device = device;
+   cs->mode = TU_CS_MODE_EXTERNAL;
+   cs->writeable = writeable;
+   cs->ib1 = false;
+   cs->status = VK_SUCCESS;
+   cs->entry_count = 0;
+   cs->read_only.bo_count = 0;
+   cs->read_write.bo_count = 0;
+   cs->refcount_bo = NULL;
+   cs->external_iova = iova;
+   cs->cond_stack_depth = 0;
+   cs->breadcrumb_emit_after = 0;
+   cs->pkt = NULL;
+}
 
 void
 tu_cs_init_suballoc(struct tu_cs *cs, struct tu_device *device,
@@ -303,8 +348,32 @@ tu_cs_end_draw_state(struct tu_cs *cs, struct tu_cs *sub_cs)
    };
 }
 
+/**
+ * Get the size of the remaining space in the current BO.
+ */
+static inline uint32_t
+tu_cs_get_space(const struct tu_cs *cs)
+{
+   return cs->end - cs->cur;
+}
+
 VkResult
-tu_cs_reserve_space(struct tu_cs *cs, uint32_t reserved_size);
+tu_cs_reserve_space_slow(struct tu_cs *cs, uint32_t reserved_size);
+
+/**
+ * Reserve space from a command stream for \a reserved_size uint32_t values.
+ * This never fails when \a cs has mode TU_CS_MODE_EXTERNAL.
+ */
+static inline VkResult
+tu_cs_reserve_space(struct tu_cs *cs, uint32_t reserved_size)
+{
+   if (likely(cs->status == VK_SUCCESS && tu_cs_get_space(cs) >= reserved_size &&
+              (cs->mode != TU_CS_MODE_GROW || cs->entry_count < cs->entry_capacity))) {
+      cs->reserved_end = cs->cur + reserved_size;
+      return VK_SUCCESS;
+   }
+   return tu_cs_reserve_space_slow(cs, reserved_size);
+}
 
 /* Write sink for OOM state: tu_cs_emit writes here harmlessly instead of
  * needing a per-dword status branch that would prevent vectorization.
@@ -339,8 +408,7 @@ tu_cs_draw_state(struct tu_cs *sub_cs, struct tu_cs *cs, uint32_t size)
    }
    tu_cs_init_external(cs, sub_cs->device, memory.map, memory.map + size,
                        memory.iova, memory.writeable);
-   tu_cs_begin(cs);
-   tu_cs_reserve_space(cs, size);
+   cs->reserved_end = cs->end;
 
    return (struct tu_draw_state) {
       .iova = memory.iova,
@@ -350,7 +418,7 @@ tu_cs_draw_state(struct tu_cs *sub_cs, struct tu_cs *cs, uint32_t size)
 }
 
 void
-tu_cs_reset(struct tu_cs *cs);
+tu_cs_reset(struct tu_cs *cs, bool release_resources = false, bool count_recording = true);
 
 VkResult
 tu_cs_add_entries(struct tu_cs *cs, struct tu_cs *target);
@@ -437,15 +505,6 @@ tu_cs_emit_array(struct tu_cs *cs, const uint32_t *values, uint32_t length)
    assert(cs->cur + length <= cs->reserved_end);
    memcpy(cs->cur, values, sizeof(uint32_t) * length);
    cs->cur += length;
-}
-
-/**
- * Get the size of the remaining space in the current BO.
- */
-static inline uint32_t
-tu_cs_get_space(const struct tu_cs *cs)
-{
-   return cs->end - cs->cur;
 }
 
 static inline void
@@ -1099,6 +1158,27 @@ tu_scratch_reg(int idx, uint32_t val = 0)
       return CP_SCRATCH_GLOBAL_REG(CHIP, idx, val);
    } else {
       return CP_SCRATCH_REG(CHIP, idx, val);
+   }
+}
+
+template <chip CHIP>
+static inline void
+tu_cs_emit_rb_done_timestamp(struct tu_cs *cs, uint64_t iova)
+{
+   if (CHIP == A6XX) {
+      tu_cs_emit_pkt7(cs, CP_EVENT_WRITE, 4);
+      tu_cs_emit(cs, CP_EVENT_WRITE_0_EVENT(RB_DONE_TS) |
+                     CP_EVENT_WRITE_0_TIMESTAMP);
+      tu_cs_emit_qw(cs, iova);
+      tu_cs_emit(cs, 0x00000000);
+   } else {
+      tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 3);
+      tu_cs_emit(cs, CP_EVENT_WRITE7_0(.event = RB_DONE_TS,
+                                       .write_src = EV_WRITE_ALWAYSON,
+                                       .write_dst = EV_DST_RAM,
+                                       .write_enabled = true)
+                        .value);
+      tu_cs_emit_qw(cs, iova);
    }
 }
 

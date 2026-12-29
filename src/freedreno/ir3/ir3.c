@@ -230,11 +230,18 @@ ir3_should_double_threadsize(struct ir3_shader_variant *v, unsigned regs_count)
        * correlated with dynamic branching).  For fp16 apps, the increased ALU
        * rate made it worth it regardless.
        */
-      if (!v->ir || uses_significant_16bit_alu(v)) {
+      bool prefer_double = compiler->info->props.prefer_double_threadsize &&
+                           !compiler->info->props.has_fs_wave_pair_mode;
+      if (!v->ir || uses_significant_16bit_alu(v) ||
+          (prefer_double && !ir3_has_latency_to_hide(v->ir))) {
          /* Check that doubling the threadsize wouldn't exceed the regfile size */
          return regs_count * 2 <= compiler->reg_size_vec4;
       } else {
-         return regs_count * 2 <= compiler->reg_size_vec4 / 4;
+         /* Allow doubled threadsize down to 3 * wave_granularity (6 waves on
+          * FD710) on GPUs where higher-GPR ALU shaders benefit from wave128.
+          */
+         unsigned divisor = prefer_double ? 3 : 4;
+         return regs_count * 2 <= compiler->reg_size_vec4 / divisor;
       }
    }
 

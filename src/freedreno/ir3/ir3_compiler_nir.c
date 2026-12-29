@@ -478,7 +478,38 @@ emit_alu_dot_4x8_as_dp4acc(struct ir3_context *ctx, nir_alu_instr *alu,
       return;
    }
 
-   assert(!info->src2_signed);
+   /* Without compliant dp4acc, src1 is always treated as unsigned. Rewrite
+    * signed-by-signed dot products using u_i = b_i ^ 0x80 = b_i + 128:
+    *   sdot(a, b) = sudot(a, b ^ 0x80808080) - sudot(a, 0x80808080)
+    * Both partial sums stay well within signed 32-bit range.
+    */
+   if (info->src2_signed) {
+      assert(info->src1_signed);
+      struct ir3_instruction *sign_mask =
+         create_immed(&ctx->build, 0x80808080u);
+      struct ir3_instruction *zero = create_immed(&ctx->build, 0);
+      struct ir3_instruction *src1_unsigned =
+         ir3_XOR_B(&ctx->build, src[1], 0, sign_mask, 0);
+      struct ir3_instruction *bias =
+         ir3_DP4ACC(&ctx->build, src[0], 0, sign_mask, 0, zero, 0);
+      bias->srcs[0]->flags |= IR3_REG_SIGNED;
+
+      if (info->sat) {
+         struct ir3_instruction *dot =
+            ir3_DP4ACC(&ctx->build, src[0], 0, src1_unsigned, 0, zero, 0);
+         dot->srcs[0]->flags |= IR3_REG_SIGNED;
+         dot = ir3_SUB_U(&ctx->build, dot, 0, bias, 0);
+         dst[0] = ir3_ADD_S(&ctx->build, dot, 0, src[2], 0);
+         dst[0]->flags |= IR3_INSTR_SAT;
+      } else {
+         struct ir3_instruction *acc =
+            ir3_SUB_U(&ctx->build, src[2], 0, bias, 0);
+         dst[0] =
+            ir3_DP4ACC(&ctx->build, src[0], 0, src1_unsigned, 0, acc, 0);
+         dst[0]->srcs[0]->flags |= IR3_REG_SIGNED;
+      }
+      return;
+   }
 
    struct ir3_instruction *accumulator = NULL;
    if (alu->op == nir_op_udot_4x8_uadd_sat) {
@@ -6167,6 +6198,9 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
    if (progress) {
       IR3_PASS(ir, ir3_dce, so);
    }
+
+   if (compiler->info->props.avoid_cat3_dual_const)
+      IR3_PASS(ir, ir3_split_cat3_dual_const);
 
    IR3_PASS(ir, ir3_sched_add_deps);
 

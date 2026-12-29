@@ -152,7 +152,7 @@ tu7_wait_for_rb_done(struct tu_cs *cs, enum cp_thread threads, bool clear)
       tu_cond_exec_end(cs);
    }
 
-   if (threads & CP_SET_THREAD_BV) {
+   if ((threads & CP_SET_THREAD_BV) && cs->device->physical_device->info->props.has_bv) {
       /* BV can race BR so we cannot wait on the same addr in both since it can be overwritten. */
       tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) | CP_COND_REG_EXEC_0_BV);
       tu_wait_for_rb_done(cs, TU_ONCHIP_BV_RB_DONE_BARRIER, value, clear);
@@ -542,6 +542,9 @@ tu7_write_onchip_val(struct tu_cs *cs, enum tu_onchip_addr addr,
 static void
 tu_add_cb_barrier_info(struct tu_cmd_buffer *cmd_buffer)
 {
+   if (!cmd_buffer->device->physical_device->info->props.has_bv)
+      return;
+
    /* Future concurrent binning cannot happen earlier than the barrier,
     * so we won't need to patch previous patchpoints. Pop them now.
     */
@@ -570,7 +573,7 @@ tu7_set_thread_br_patchpoint(struct tu_cmd_buffer *cmd,
 {
    tu_cs_emit_pkt7(cs, CP_THREAD_CONTROL, 1);
 
-   if (!force_disable_cb) {
+   if (!force_disable_cb && cmd->device->physical_device->info->props.has_bv) {
       struct tu_cb_control_point info = {
          .type = TU_CB_CONTROL_TYPE_PATCHPOINT,
          .patchpoint = cs->cur,
@@ -591,14 +594,16 @@ tu7_set_thread_both_patchpoint(struct tu_cmd_buffer *cmd,
 {
    tu_cs_emit_pkt7(cs, CP_THREAD_CONTROL, 1);
 
-   struct tu_cb_control_point info = {
-      .type = TU_CB_CONTROL_TYPE_PATCHPOINT,
-      .patchpoint = cs->cur,
-      .patch_value = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BOTH),
-      .original_value = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
-                        CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE,
-   };
-   util_dynarray_append(&cmd->cb_control_points, info);
+   if (cmd->device->physical_device->info->props.has_bv) {
+      struct tu_cb_control_point info = {
+         .type = TU_CB_CONTROL_TYPE_PATCHPOINT,
+         .patchpoint = cs->cur,
+         .patch_value = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BOTH),
+         .original_value = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
+                           CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE,
+      };
+      util_dynarray_append(&cmd->cb_control_points, info);
+   }
 
    tu_cs_emit(cs, CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
                      CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE);
@@ -617,7 +622,7 @@ tu_emit_cache_flush(struct tu_cmd_buffer *cmd_buffer)
 
    if ((flushes & TU_CMD_FLAG_WAIT_FOR_BR) && CHIP >= A7XX &&
        !(cmd_buffer->state.pass && cmd_buffer->state.renderpass_cb_disabled) &&
-       cmd_buffer->device->instance->drirc.perf.allow_concurrent_binning) {
+       tu_device_allows_cb(cmd_buffer->device)) {
       trace_start_concurrent_binning_barrier(&cmd_buffer->trace, cs, cmd_buffer);
 
       /* Wait-for-BR when repeated a lot of times per frame can add up
@@ -689,7 +694,7 @@ void
 tu_emit_cache_flush_renderpass(struct tu_cmd_buffer *cmd_buffer)
 {
    if (!cmd_buffer->state.renderpass_cache.flush_bits &&
-       likely(!tu_env.debug))
+       likely(!TU_DEBUG_ANY(TU_DEBUG_FLUSHALL | TU_DEBUG_SYNCDRAW)))
       return;
 
    struct tu_cs *cs = &cmd_buffer->draw_cs;
@@ -849,12 +854,15 @@ tu_emit_cache_flush_ccu(struct tu_cmd_buffer *cmd_buffer,
       emit_rb_ccu_cntl<CHIP>(cs, cmd_buffer->device,
                              ccu_state == TU_CMD_CCU_GMEM);
       if (cmd_buffer->device->physical_device->info->props.has_gmem_vpc_attr_buf) {
-         tu7_thread_control(cs, CP_SET_THREAD_BOTH);
+         const bool has_bv = cmd_buffer->device->physical_device->info->props.has_bv;
+         if (has_bv)
+            tu7_thread_control(cs, CP_SET_THREAD_BOTH);
 
          emit_vpc_attr_buf<CHIP>(cs, cmd_buffer->device,
                                  ccu_state == TU_CMD_CCU_GMEM);
 
-         tu7_set_thread_br_patchpoint(cmd_buffer, cs, false);
+         if (has_bv)
+            tu7_set_thread_br_patchpoint(cmd_buffer, cs, false);
       }
       cmd_buffer->state.ccu_state = ccu_state;
    }
@@ -1277,7 +1285,9 @@ tu_cs_emit_draw_state(struct tu_cs *cs, uint32_t id, struct tu_draw_state state)
    switch (id) {
    case TU_DRAW_STATE_VS:
    case TU_DRAW_STATE_FS:
+   case TU_DRAW_STATE_FS_PARAMS:
    case TU_DRAW_STATE_VPC:
+   case TU_DRAW_STATE_DYNAMIC + TU_DYNAMIC_STATE_BLEND_CONSTANTS:
    /* The blob seems to not enable this (DESC_SETS_LOAD) for binning, even
     * when resources would actually be used in the binning shader.
     * Presumably the overhead of prefetching the resources isn't
@@ -1464,13 +1474,14 @@ use_hw_binning(struct tu_cmd_buffer *cmd)
       return true;
    }
 
-   /* VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT emulates GL_PRIMITIVES_GENERATED,
-    * which wasn't designed to care about tilers and expects the result not to
-    * be multiplied by tile count.
+   /* VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT and vertex-stage pipeline
+    * statistics queries expect geometry counts not to be multiplied by tile
+    * count.
     * See https://gitlab.khronos.org/vulkan/vulkan/-/issues/3131
     */
    if (cmd->state.rp.has_prim_generated_query_in_rp ||
-       cmd->state.prim_generated_query_running_before_rp) {
+       cmd->state.rp.has_vtx_stats_query_in_rp ||
+       cmd->state.prim_counters_running > 0) {
       assert(vsc->binning_possible);
       return true;
    }
@@ -1552,14 +1563,16 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
       return true;
    }
 
-   /* QUERY_TYPE_PRIMITIVES_GENERATED is incompatible with non-hw binning
-    * GMEM rendering, see use_hw_binning.
+   /* QUERY_TYPE_PRIMITIVES_GENERATED and vertex-stage pipeline statistics
+    * queries are incompatible with non-hw binning GMEM rendering, see
+    * use_hw_binning.
     */
    if ((cmd->state.rp.has_prim_generated_query_in_rp ||
-        cmd->state.prim_generated_query_running_before_rp) &&
+        cmd->state.rp.has_vtx_stats_query_in_rp ||
+        cmd->state.prim_counters_running > 0) &&
        !vsc->binning_possible) {
       cmd->state.rp.force_render_mode_reason =
-         "QUERY_TYPE_PRIMITIVES_GENERATED is incompatible with non-hw binning GMEM rendering";
+         "Primitive/vertex stats query is incompatible with non-hw binning GMEM rendering";
       return true;
    }
 
@@ -1622,12 +1635,11 @@ tu6_emit_bin_size_gmem(struct tu_cmd_buffer *cmd,
 {
    struct tu_physical_device *phys_dev = cmd->device->physical_device;
    const struct tu_tiling_config *tiling = cmd->state.tiling;
-   bool hw_binning = use_hw_binning(cmd);
+   /* Enable EARLY_Z feedback even without HW binning, since no binning pass
+    * ran to populate LRZ (matching tu6_sysmem_render_begin).
+    */
    enum a6xx_lrz_feedback_mask feedback_mask =
-      phys_dev->info->props.has_lrz_feedback
-                     ? (hw_binning ? LRZ_FEEDBACK_EARLY_Z_OR_EARLY_Z_LATE_Z :
-                        LRZ_FEEDBACK_EARLY_Z_LATE_Z)
-                     : LRZ_FEEDBACK_NONE;
+      phys_dev->info->props.has_lrz_feedback ? LRZ_FEEDBACK_EARLY_Z_OR_EARLY_Z_LATE_Z : LRZ_FEEDBACK_NONE;
    if (cmd->state.pass->has_fdm && (CHIP >= A8XX))
       feedback_mask = LRZ_FEEDBACK_NONE;
    tu6_emit_bin_size<CHIP>(
@@ -2017,14 +2029,32 @@ tu6_emit_tile_select(struct tu_cmd_buffer *cmd,
           * fast path except for the last row/column where the end has to be
           * aligned to the framebuffer end.
           *
-          * We don't just directly check for aligned-ness because that depends
-          * on the actual offset, and signficantly changing the performance
-          * could result in jank between frames as the offset changes.
+          * We don't just directly check for aligned-ness on non-subsampled
+          * stores because that depends on the actual offset, and significantly
+          * changing the performance could result in jank between frames as the
+          * offset changes. For subsampled stores, still check subsampled_pos
+          * against gmem_align_w/h because software-scaled or apron-shifted bins
+          * (such as without HW bin scaling) can remain unaligned and cannot use
+          * the fast store path.
           */
-         bool non_subsampled_use_fast_store = !fdm_offsets && !bin_scale_en;
+         bool non_subsampled_use_fast_store = !fdm_offsets && !bin_is_scaled;
          bool subsampled_use_fast_store = non_subsampled_use_fast_store ||
             (tile->subsampled_views == tile->visible_views &&
              !tile->subsampled_border);
+         if (subsampled_use_fast_store && !non_subsampled_use_fast_store) {
+            const struct fd_dev_info *info = cmd->device->physical_device->info;
+            u_foreach_bit (view, tile->visible_views) {
+               const VkRect2D *pos = &tile->subsampled_pos[view];
+               if (pos->offset.x < 0 || pos->offset.y < 0 ||
+                   (static_cast<uint32_t>(pos->offset.x) % info->gmem_align_w) ||
+                   (pos->extent.width % info->gmem_align_w) ||
+                   (static_cast<uint32_t>(pos->offset.y) % info->gmem_align_h) ||
+                   (pos->extent.height % info->gmem_align_h)) {
+                  subsampled_use_fast_store = false;
+                  break;
+               }
+            }
+         }
 
          tu7_set_pred_mask(cs, (1u << TU_PREDICATE_SUBSAMPLED_FAST_STORE) |
                                (1u << TU_PREDICATE_SUBSAMPLED_NO_FAST_STORE),
@@ -2334,11 +2364,15 @@ tu_disable_draw_states(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    cmd->state.dirty |= TU_CMD_DIRTY_DRAW_STATE;
 }
 
+/* Returns true if A7XX concurrent resolve and unresolve were both enabled in
+ * the emitted RB_CCU_CNTL.
+ */
 template <chip CHIP>
-static void
+static bool
 tu6_init_static_regs(struct tu_device *dev, struct tu_cs *cs)
 {
    const struct tu_physical_device *phys_dev = dev->physical_device;
+   bool concurrent_resolve = false;
 
    if (CHIP == A7XX) {
       /* On A7XX, RB_CCU_CNTL was broken into two registers, RB_CCU_CNTL which has
@@ -2362,6 +2396,9 @@ tu6_init_static_regs(struct tu_device *dev, struct tu_cs *cs)
          .concurrent_resolve_mode = resolve_mode,
          .concurrent_unresolve_mode = unresolve_mode,
       ));
+
+      concurrent_resolve = resolve_mode != CONCURRENT_RESOLVE_MODE_DISABLED &&
+                           unresolve_mode != CONCURRENT_UNRESOLVE_MODE_DISABLED;
    }
 
    for (size_t i = 0; i < ARRAY_SIZE(phys_dev->info->magic_raw); i++) {
@@ -2540,6 +2577,8 @@ tu6_init_static_regs(struct tu_device *dev, struct tu_cs *cs)
       .constlen = 8,
       .enabled = true,
    ));
+
+   return concurrent_resolve;
 }
 
 /* Emit the bin restore preamble, which runs in between bins when L1
@@ -2553,10 +2592,12 @@ template <chip CHIP>
 static void
 tu_emit_bin_preamble(struct tu_device *dev, struct tu_cs *cs, bool bv)
 {
-   tu6_init_static_regs<CHIP>(dev, cs);
+   bool concurrent_resolve = tu6_init_static_regs<CHIP>(dev, cs);
 
-   if (!bv)
+   if (!bv) {
+      dev->bin_preamble_concurrent_resolve = concurrent_resolve;
       emit_rb_ccu_cntl<CHIP>(cs, dev, true);
+   }
    emit_vpc_attr_buf<CHIP>(cs, dev, true);
 
    if (CHIP >= A7XX && !bv) {
@@ -2638,7 +2679,10 @@ tu_init_hw(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    if (CHIP == A6XX) {
       tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
    } else {
-      tu7_thread_control(cs, CP_SET_THREAD_BOTH);
+      if (phys_dev->info->props.has_bv)
+         tu7_thread_control(cs, CP_SET_THREAD_BOTH);
+      else
+         tu7_set_thread_br_patchpoint(cmd, cs, true);
 
       tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_INVALIDATE_COLOR);
       tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_INVALIDATE_DEPTH);
@@ -2670,7 +2714,7 @@ tu_init_hw(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    cmd->state.cache.pending_flush_bits &=
       ~(TU_CMD_FLAG_WAIT_FOR_IDLE | TU_CMD_FLAG_CACHE_INVALIDATE);
 
-   tu6_init_static_regs<CHIP>(cmd->device, cs);
+   cmd->state.concurrent_resolve_enabled = tu6_init_static_regs<CHIP>(cmd->device, cs);
    tu_init_hw_rp<CHIP>(cs);
 
    emit_rb_ccu_cntl<CHIP>(cs, cmd->device, false);
@@ -2688,7 +2732,7 @@ tu_init_hw(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
       tu_cs_emit_ib(cs, &dev->cmdbuf_QCTDD09112208_cmdbuf_start_cs_entry);
    }
 
-   if (CHIP >= A7XX) {
+   if (CHIP >= A7XX && phys_dev->info->props.has_bv) {
       if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
          tu_cs_set_writeable(cs, true);
 
@@ -2732,7 +2776,8 @@ tu_init_hw(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    }
 
    if (CHIP >= A7XX) {
-      tu7_thread_control(cs, CP_SET_THREAD_BOTH);
+      if (phys_dev->info->props.has_bv)
+         tu7_thread_control(cs, CP_SET_THREAD_BOTH);
 
       tu7_set_pred_mask(cs, (1u << TU_PREDICATE_VTX_STATS_RUNNING) |
                             (1u << TU_PREDICATE_VTX_STATS_NOT_RUNNING),
@@ -2761,11 +2806,19 @@ tu_init_hw(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
       tu_cs_emit(cs, CP_SET_AMBLE_2_TYPE(POSTAMBLE_AMBLE_TYPE));
    }
 
-   if (CHIP >= A7XX) {
+   if (CHIP >= A7XX && phys_dev->info->props.has_bv) {
       tu7_set_thread_br_patchpoint(cmd, cs, false);
    }
 
    tu_cs_sanity_check(cs);
+
+   if (!track_preempt_latency && !u_trace_enabled(&dev->trace_context) && !u_trace_has_points(&cmd->trace) &&
+       !TU_DEBUG_START(CHECK_CMD_BUFFER_STATUS) && !cmd->state.cache.flush_bits) {
+      cmd->init_cs_entry_count = cs->entry_count;
+      cmd->init_cs_cur = cs->cur;
+      cmd->init_pending_flush_bits = cmd->state.cache.pending_flush_bits;
+      cmd->init_can_skip = true;
+   }
 }
 
 bool
@@ -3377,6 +3430,12 @@ tu7_emit_concurrent_binning_start(struct tu_cmd_buffer *cmd,
                                   struct tu_cs *cs,
                                   bool disable_cb)
 {
+   if (!cmd->device->physical_device->info->props.has_bv) {
+      tu7_cb_disable_reason(true, cmd, "globally disabled");
+      cmd->state.renderpass_cb_disabled = true;
+      return false;
+   }
+
    if (tu7_cb_disable_reason(disable_cb, cmd, "disable_cb") ||
        /* LRZ can only be cleared via fast clear in BV. Disable CB if we can't
         * use it.
@@ -3392,7 +3451,7 @@ tu7_emit_concurrent_binning_start(struct tu_cmd_buffer *cmd,
           cmd->state.lrz.image_view &&
           !fdl6_lrz_fc_fully_covered(&cmd->state.lrz.image_view->image->lrz_layout),
           cmd, "partial LRZ fast clear") ||
-       tu7_cb_disable_reason(!cmd->device->instance->drirc.perf.allow_concurrent_binning, cmd,
+       tu7_cb_disable_reason(!tu_device_allows_cb(cmd->device), cmd,
                              "globally disabled")) {
      tu_cs_emit_pkt7(cs, CP_THREAD_CONTROL, 1);
      tu_cs_emit(cs, CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
@@ -3545,7 +3604,7 @@ tu6_sysmem_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
 
    tu_set_render_mode<CHIP>(cs, {RM6_DIRECT_RENDER});
 
-   /* A7XX TODO: blob doesn't use CP_SKIP_IB2_ENABLE_* */
+   /* Ensure IB2 skipping is disabled for sysmem rendering. */
    tu_cs_emit_pkt7(cs, CP_SKIP_IB2_ENABLE_GLOBAL, 1);
    tu_cs_emit(cs, 0x0);
 
@@ -3604,7 +3663,7 @@ tu6_sysmem_render_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    /* Clear the resource list for any LRZ resources we emitted at the
     * beginning.
     */
-   if (CHIP >= A7XX) {
+   if (CHIP >= A7XX && cmd->device->physical_device->info->props.has_bv) {
       tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 4);
       tu_cs_emit(cs, CP_EVENT_WRITE7_0_EVENT(DUMMY_EVENT) |
                      CP_EVENT_WRITE7_0_CLEAR_RENDER_RESOURCE |
@@ -3790,7 +3849,7 @@ tu6_tile_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    if (!use_cb)
       tu_trace_start_render_pass(cmd);
 
-   tu_lrz_tiling_begin<CHIP>(cmd, cs);
+   tu_lrz_tiling_begin<CHIP>(cmd, cs, use_binning);
 
    /* tu_lrz_tiling_begin() can accumulate additional flushes. If that happens
     * CB should be disabled, so it's safe to just emit them here.
@@ -3856,21 +3915,20 @@ tu6_tile_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
       if ((CHIP >= A8XX) && cmd->state.pass->has_fdm)
          tu_emit_event_write<CHIP>(cmd, cs, FD_LRZ_FLUSH);
 
-
-      /* Enable early return from CP_INDIRECT_BUFFER once the visibility stream
-       * is done.  We don't enable this if there are stores in a non-final
-       * subpass, because it's more important to be able to share gmem space
-       * between attachments by storing early, than it is to do IB2 skipping
-       * (which has an effect we struggle to even measure).
+      /* On A6XX, enable early return from CP_INDIRECT_BUFFER once the
+       * visibility stream is done at the start of tile rendering and clear
+       * CP_SKIP_IB2_ENABLE_GLOBAL before tile_store_cs on each tile.
        */
-      if (pass->allow_ib2_skipping) {
+      if (CHIP == A6XX && pass->allow_ib2_skipping &&
+          !cmd->state.rp.disable_ib2_skipping &&
+          u_trace_iterator_equal(cmd->trace_renderpass_start, u_trace_end_iterator(&cmd->rp_trace))) {
          tu_cs_emit_pkt7(cs, CP_SKIP_IB2_ENABLE_GLOBAL, 1);
          tu_cs_emit(cs, 0x1);
          tu_cs_emit_pkt7(cs, CP_SKIP_IB2_ENABLE_LOCAL, 1);
          tu_cs_emit(cs, 0x1);
       }
    } else {
-      if (vsc->binning_possible) {
+      if (vsc->binning_possible && (CHIP == A6XX || pass->has_cond_load_store)) {
          /* Mark all tiles as visible for tu6_emit_cond_for_load_stores(), since
           * the actual binner didn't run.
           */
@@ -3883,72 +3941,87 @@ tu6_tile_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
 
    if (vsc->binning_possible) {
       /* Upload state regs to memory to be restored on skipsaverestore
-       * preemption. On a7xx this is considered part of the vis stream that
-       * requires a patchpoint.
+       * preemption (A6XX) or copied into OC_MEM for conditional load/store
+       * (A7XX+). On A7XX+ nothing else reads vsc_state or OC_MEM, so skip the
+       * round-trip and CP_WAIT_FOR_ME when the pass has no conditional
+       * load/store.
        */
+      const bool need_vsc_state = CHIP == A6XX || pass->has_cond_load_store;
       struct tu_cs patch_cs;
-      struct tu_cs *vsc_cs = CHIP >= A7XX ? tu_vis_stream_patch_begin(cmd, cs, &patch_cs, 4) : cs;
+      struct tu_cs *vsc_cs = NULL;
+      if (need_vsc_state) {
+         vsc_cs = CHIP >= A7XX ? tu_vis_stream_patch_begin(cmd, cs, &patch_cs, 4) : cs;
 
-      tu_cs_emit_pkt7(vsc_cs, CP_REG_TO_MEM, 3);
-      tu_cs_emit(vsc_cs, CP_REG_TO_MEM_0_REG(REG_A6XX_VSC_CHANNEL_VISIBILITY(0)) | CP_REG_TO_MEM_0_CNT(32));
-      if (CHIP >= A7XX)
-         tu_emit_vis_stream_patchpoint(cmd, vsc_cs, cmd->vsc_state_offset);
-      else
-         tu_cs_emit_qw(vsc_cs, global_iova(cmd, vsc_state));
-
-      tu_vis_stream_patch_end(cmd, cs, vsc_cs);
-
-      if (CHIP >= A7XX) {
-         uint32_t num_vsc_pipes = phys_dev->info->num_vsc_pipes;
-
-         tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
-         tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
-
-         if (use_binning) {
-            tu_cs_emit_pkt7(cs, CP_THREAD_CONTROL, 1);
-            tu_cs_emit(cs, CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BV));
-
-            tu_lrz_after_bv<CHIP>(cmd, cs);
-
-            /* Signal that BV is done for this render pass. This always has to
-             * be executed, even when CB is dynamically disabled, because we
-             * need to keep BR and BV counts in sync with which visibility
-             * streams are in use.
-             */
-            tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 1);
-            tu_cs_emit(cs, CP_EVENT_WRITE7_0_EVENT(DUMMY_EVENT) |
-                           CP_EVENT_WRITE7_0_INC_BV_COUNT);
-
-            /* This mode seems to be only used by BV and signals that a
-             * simpler save/restore procedure can be used in between render
-             * passes.
-             */
-            tu_set_render_mode<CHIP>(cs, {RM7_BIN_VISIBILITY_END});
-         }
-
-         tu7_thread_control(cs, CP_SET_THREAD_BR);
-
-         if (use_binning) {
-            /* Wait for the BV to be done for this render pass. */
-            tu_cs_emit_pkt7(cs, CP_BV_BR_COUNT_OPS, 1);
-            tu_cs_emit(cs, CP_BV_BR_COUNT_OPS_0_OP(PIPE_BR_WAIT_FOR_BV));
-         }
-
-         /* The VSC and CP_MEM_TO_OC_MEM */
-         vsc_cs = tu_vis_stream_patch_begin(cmd, cs, &patch_cs, tu_vsc_size<CHIP>() + 5);
-
-         /* Emit vis stream on BR */
-         if (use_binning)
-            tu_emit_vsc<CHIP>(cmd, vsc_cs);
-
-         tu_cs_emit_pkt7(vsc_cs, CP_MEM_TO_OC_MEM, 4);
-         tu_cs_emit(vsc_cs, num_vsc_pipes); /* count */
-         tu_cs_emit(vsc_cs, 0);             /* offset */
-         tu_emit_vis_stream_patchpoint(cmd, vsc_cs, cmd->vsc_state_offset);
+         tu_cs_emit_pkt7(vsc_cs, CP_REG_TO_MEM, 3);
+         tu_cs_emit(vsc_cs, CP_REG_TO_MEM_0_REG(REG_A6XX_VSC_CHANNEL_VISIBILITY(0)) | CP_REG_TO_MEM_0_CNT(32));
+         if (CHIP >= A7XX)
+            tu_emit_vis_stream_patchpoint(cmd, vsc_cs, cmd->vsc_state_offset);
+         else
+            tu_cs_emit_qw(vsc_cs, global_iova(cmd, vsc_state));
 
          tu_vis_stream_patch_end(cmd, cs, vsc_cs);
       }
-   } else if (CHIP >= A7XX) {
+
+      if (CHIP >= A7XX) {
+         uint32_t num_vsc_pipes = phys_dev->info->num_vsc_pipes;
+         const bool has_bv = phys_dev->info->props.has_bv;
+
+         if (need_vsc_state || has_bv) {
+            tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+            tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+         }
+
+         if (has_bv) {
+            if (use_binning) {
+               tu_cs_emit_pkt7(cs, CP_THREAD_CONTROL, 1);
+               tu_cs_emit(cs, CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BV));
+
+               tu_lrz_after_bv<CHIP>(cmd, cs);
+
+               /* Signal that BV is done for this render pass. This always has to
+                * be executed, even when CB is dynamically disabled, because we
+                * need to keep BR and BV counts in sync with which visibility
+                * streams are in use.
+                */
+               tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 1);
+               tu_cs_emit(cs, CP_EVENT_WRITE7_0_EVENT(DUMMY_EVENT) | CP_EVENT_WRITE7_0_INC_BV_COUNT);
+
+               /* This mode seems to be only used by BV and signals that a
+                * simpler save/restore procedure can be used in between render
+                * passes.
+                */
+               tu_set_render_mode<CHIP>(cs, { RM7_BIN_VISIBILITY_END });
+            }
+
+            tu7_thread_control(cs, CP_SET_THREAD_BR);
+
+            if (use_binning) {
+               /* Wait for the BV to be done for this render pass. */
+               tu_cs_emit_pkt7(cs, CP_BV_BR_COUNT_OPS, 1);
+               tu_cs_emit(cs, CP_BV_BR_COUNT_OPS_0_OP(PIPE_BR_WAIT_FOR_BV));
+            }
+         }
+
+         /* The VSC and CP_MEM_TO_OC_MEM */
+         if (use_binning || need_vsc_state) {
+            uint32_t patch_dwords = (use_binning ? tu_vsc_size<CHIP>() : 0) + (need_vsc_state ? 5 : 0);
+            vsc_cs = tu_vis_stream_patch_begin(cmd, cs, &patch_cs, patch_dwords);
+
+            /* Emit vis stream on BR */
+            if (use_binning)
+               tu_emit_vsc<CHIP>(cmd, vsc_cs);
+
+            if (need_vsc_state) {
+               tu_cs_emit_pkt7(vsc_cs, CP_MEM_TO_OC_MEM, 4);
+               tu_cs_emit(vsc_cs, num_vsc_pipes); /* count */
+               tu_cs_emit(vsc_cs, 0);             /* offset */
+               tu_emit_vis_stream_patchpoint(cmd, vsc_cs, cmd->vsc_state_offset);
+            }
+
+            tu_vis_stream_patch_end(cmd, cs, vsc_cs);
+         }
+      }
+   } else if (CHIP >= A7XX && phys_dev->info->props.has_bv) {
       /* Earlier we disabled concurrent binning to make LRZ fast-clear work
        * with no HW binning, now re-enable it while staying on BR.
        */
@@ -3971,7 +4044,8 @@ tu6_render_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
                 const struct tu_tile_config *tile,
                 const VkOffset2D *fdm_offsets,
                 tu_autotune::rp_ctx_t rp_ctx,
-                const struct tu_vsc_config *vsc)
+                const struct tu_vsc_config *vsc,
+                bool skip_tile_wfi)
 {
    uint32_t tile_idx = (tile->pos.y * vsc->tile_count.width) + tile->pos.x;
    tu6_emit_tile_select<CHIP>(cmd, &cmd->cs, tile, fdm_offsets);
@@ -3984,14 +4058,34 @@ tu6_render_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    /* Primitives that passed all tests are still counted in in each
     * tile even with HW binning beforehand. Do not permit it.
     */
-   if (cmd->state.prim_generated_query_running_before_rp)
+   if (cmd->state.prim_counters_running > 0)
       tu_emit_event_write<CHIP>(cmd, cs, FD_STOP_PRIMITIVE_CTRS);
 
+   /* Enable early return from draw_cs IB2 once the tile's visibility stream is
+    * done, and disable it again right after so tile_store_cs and post-draw
+    * commands always run. Re-enable per tile because the previous tile
+    * disabled it before storing.
+    */
+   const bool skip_ib2 =
+      use_hw_binning(cmd) && cmd->state.pass->allow_ib2_skipping &&
+      !cmd->state.rp.disable_ib2_skipping &&
+      u_trace_iterator_equal(cmd->trace_renderpass_start, u_trace_end_iterator(&cmd->rp_trace));
+
    tu_occlusion_query_draws_begin<CHIP>(cmd, cs);
+   if (CHIP >= A7XX && skip_ib2) {
+      tu_cs_emit_pkt7(cs, CP_SKIP_IB2_ENABLE_GLOBAL, 1);
+      tu_cs_emit(cs, 0x1);
+      tu_cs_emit_pkt7(cs, CP_SKIP_IB2_ENABLE_LOCAL, 1);
+      tu_cs_emit(cs, 0x1);
+   }
    tu_cs_emit_call(cs, &cmd->draw_cs);
+   if (CHIP >= A7XX && skip_ib2) {
+      tu_cs_emit_pkt7(cs, CP_SKIP_IB2_ENABLE_GLOBAL, 1);
+      tu_cs_emit(cs, 0x0);
+   }
    tu_occlusion_query_draws_end<CHIP>(cmd, cs);
 
-   if (cmd->state.prim_generated_query_running_before_rp)
+   if (cmd->state.prim_counters_running > 0)
       tu_emit_event_write<CHIP>(cmd, cs, FD_START_PRIMITIVE_CTRS);
 
    cmd->device->autotune->end_tile(cmd, cs, rp_ctx, tile_idx);
@@ -4007,7 +4101,7 @@ tu6_render_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
       tu6_emit_cond_for_load_stores<CHIP>(cmd, cs, tile->pipe, slot, false);
    }
 
-   if (cmd->state.pass->allow_ib2_skipping) {
+   if (CHIP == A6XX && skip_ib2) {
       /* Disable CP_INDIRECT_BUFFER/CP_DRAW skipping again at the end of the
        * pass -- tile_store_cs is for stores that can't be skipped based on
        * visibility.
@@ -4019,7 +4113,8 @@ tu6_render_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    tu_cs_emit_call(cs, &cmd->tile_store_cs);
 
    tu_clone_trace_range<CHIP>(cmd, cs, &cmd->trace, cmd->trace_renderpass_start, u_trace_end_iterator(&cmd->rp_trace));
-   tu_cs_emit_wfi(cs);
+   if (!skip_tile_wfi)
+      tu_cs_emit_wfi(cs);
 
    tu_set_render_mode<CHIP>(cs, {RM6_BIN_RENDER_END});
 
@@ -4031,8 +4126,11 @@ tu6_render_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
 template <chip CHIP>
 static void
 tu6_tile_render_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
-                    tu_autotune::rp_ctx_t rp_ctx)
+                    tu_autotune::rp_ctx_t rp_ctx, bool skipped_tile_wfi)
 {
+   if (skipped_tile_wfi)
+      tu_cs_emit_wfi(cs);
+
    tu_cs_emit_call(cs, &cmd->draw_epilogue_cs);
 
    tu_lrz_tiling_end<CHIP>(cmd, cs);
@@ -4047,7 +4145,7 @@ tu6_tile_render_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
     * resources, currently only used for LRZ, and reset the overflow onchip
     * register.
     */
-   if (CHIP >= A7XX) {
+   if (CHIP >= A7XX && cmd->device->physical_device->info->props.has_bv) {
       tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 4);
       tu_cs_emit(cs, CP_EVENT_WRITE7_0_EVENT(DUMMY_EVENT) |
                      COND(hw_binning, CP_EVENT_WRITE7_0_INC_BR_COUNT) |
@@ -4225,6 +4323,24 @@ tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,
 
    tu6_tile_render_begin<CHIP>(cmd, &cmd->cs, rp_ctx, fdm_offsets);
 
+   /* With full GMEM layout, all tile stores use CP_EVENT_WRITE::BLIT (never
+    * CCU-backed 2D/3D fallback stores). On A6XX, RB serializes event-blit
+    * resolves in order against the next tile without draining the whole
+    * pipeline (matching fd6_gmem and the A610 proprietary driver); on A7XX,
+    * concurrent resolve and unresolve order them. Emit a single WFI at the
+    * start of tu6_tile_render_end instead. Keep the per-tile WFI when FDM bin
+    * patchpoints are present so the next tile's CP_MEM_WRITE cannot race
+    * in-flight reads from the previous tile.
+    */
+   const bool skip_tile_wfi =
+      cmd->state.gmem_layout == TU_GMEM_LAYOUT_FULL &&
+      cmd->fdm_bin_patchpoints.size == 0 &&
+      (CHIP == A6XX ||
+       (CHIP == A7XX &&
+        cmd->state.concurrent_resolve_enabled &&
+        cmd->device->bin_preamble_concurrent_resolve &&
+        !TU_DEBUG_ANY(TU_DEBUG_NO_CONCURRENT_RESOLVES | TU_DEBUG_NO_CONCURRENT_UNRESOLVES)));
+
 #ifdef HAVE_PERFETTO
    const unsigned views = tu_fdm_num_layers(cmd);
    const int tile_count = vsc->tile_count.height * vsc->tile_count.width;
@@ -4281,14 +4397,14 @@ tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,
                }
 #endif
 
-               tu6_render_tile<CHIP>(cmd, &cmd->cs, tile, fdm_offsets, rp_ctx, vsc);
+               tu6_render_tile<CHIP>(cmd, &cmd->cs, tile, fdm_offsets, rp_ctx, vsc, skip_tile_wfi);
             }
             slot_row += tile_row_stride;
          }
       }
    }
 
-   tu6_tile_render_end<CHIP>(cmd, &cmd->cs, rp_ctx);
+   tu6_tile_render_end<CHIP>(cmd, &cmd->cs, rp_ctx, skip_tile_wfi);
 
    /* Outside of renderpasses we assume all draw states are disabled. We do
     * this outside the draw CS for the normal case where 3d gmem stores aren't
@@ -4404,6 +4520,7 @@ static void tu_reset_render_pass(struct tu_cmd_buffer *cmd_buffer)
 
    /* Patchpoints have been executed */
    util_dynarray_clear(&cmd_buffer->fdm_bin_patchpoints);
+   util_dynarray_clear(&cmd_buffer->lrz_patchpoints);
    ralloc_free(cmd_buffer->patchpoints_ctx);
    cmd_buffer->patchpoints_ctx = NULL;
 
@@ -4514,6 +4631,7 @@ tu_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
       tu_destroy_memory(cmd_buffer->device, *mem);
    }
    util_dynarray_fini(&cmd_buffer->msrtss_depth_temporaries);
+   util_dynarray_fini(&cmd_buffer->deferred_oq_iovas);
 
    ralloc_free(cmd_buffer->patchpoints_ctx);
    ralloc_free(cmd_buffer->pre_chain.patchpoints_ctx);
@@ -4521,22 +4639,25 @@ tu_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
    util_dynarray_fini(&cmd_buffer->pre_chain.fdm_bin_patchpoints);
    util_dynarray_fini(&cmd_buffer->vis_stream_patchpoints);
    util_dynarray_fini(&cmd_buffer->cb_control_points);
+   util_dynarray_fini(&cmd_buffer->lrz_patchpoints);
 
    util_dynarray_foreach (&cmd_buffer->vis_stream_bos, struct tu_bo *,
                           bo) {
       tu_bo_finish(cmd_buffer->device, *bo);
    }
 
-   mtx_lock(&cmd_buffer->device->vis_stream_suballocator_mtx);
-   util_dynarray_foreach (&cmd_buffer->vis_stream_cs_bos,
-                          struct tu_vis_stream_patchpoint_cs,
-                          bo) {
-      tu_suballoc_bo_free(&cmd_buffer->device->vis_stream_suballocator,
-                          &bo->cs_bo);
-      tu_suballoc_bo_free(&cmd_buffer->device->vis_stream_suballocator,
-                          &bo->fence_bo);
+   if (cmd_buffer->vis_stream_cs_bos.size) {
+      mtx_lock(&cmd_buffer->device->vis_stream_suballocator_mtx);
+      util_dynarray_foreach (&cmd_buffer->vis_stream_cs_bos,
+                             struct tu_vis_stream_patchpoint_cs,
+                             bo) {
+         tu_suballoc_bo_free(&cmd_buffer->device->vis_stream_suballocator,
+                             &bo->cs_bo);
+         tu_suballoc_bo_free(&cmd_buffer->device->vis_stream_suballocator,
+                             &bo->fence_bo);
+      }
+      mtx_unlock(&cmd_buffer->device->vis_stream_suballocator_mtx);
    }
-   mtx_unlock(&cmd_buffer->device->vis_stream_suballocator_mtx);
 
    util_dynarray_fini(&cmd_buffer->vis_stream_bos);
    util_dynarray_fini(&cmd_buffer->vis_stream_cs_bos);
@@ -4547,7 +4668,7 @@ tu_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
 
 static void
 tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
-                    UNUSED VkCommandBufferResetFlags flags)
+                    VkCommandBufferResetFlags flags)
 {
    struct tu_cmd_buffer *cmd_buffer =
       container_of(vk_cmd_buffer, struct tu_cmd_buffer, vk);
@@ -4563,13 +4684,14 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
        cmd_buffer->vk.record_result = status_check_result;
     }
 
-   tu_cs_reset(&cmd_buffer->cs);
-   tu_cs_reset(&cmd_buffer->draw_cs);
-   tu_cs_reset(&cmd_buffer->tile_store_cs);
-   tu_cs_reset(&cmd_buffer->draw_epilogue_cs);
-   tu_cs_reset(&cmd_buffer->sub_cs);
-   tu_cs_reset(&cmd_buffer->pre_chain.draw_cs);
-   tu_cs_reset(&cmd_buffer->pre_chain.draw_epilogue_cs);
+   const bool release_resources = (flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) != 0;
+   tu_cs_reset(&cmd_buffer->cs, release_resources);
+   tu_cs_reset(&cmd_buffer->draw_cs, release_resources);
+   tu_cs_reset(&cmd_buffer->tile_store_cs, release_resources);
+   tu_cs_reset(&cmd_buffer->draw_epilogue_cs, release_resources);
+   tu_cs_reset(&cmd_buffer->sub_cs, release_resources);
+   tu_cs_reset(&cmd_buffer->pre_chain.draw_cs, release_resources);
+   tu_cs_reset(&cmd_buffer->pre_chain.draw_epilogue_cs, release_resources);
 
    cmd_buffer->autotune_ctx.reset(*cmd_buffer->device->autotune);
 
@@ -4596,6 +4718,9 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
       tu_destroy_memory(cmd_buffer->device, *mem);
    }
    util_dynarray_clear(&cmd_buffer->msrtss_depth_temporaries);
+   util_dynarray_clear(&cmd_buffer->deferred_oq_iovas);
+   cmd_buffer->deferred_oq_arm_entry = {};
+   cmd_buffer->deferred_oq_accum_entry = {};
 
    u_trace_fini(&cmd_buffer->trace);
    u_trace_init(&cmd_buffer->trace, &cmd_buffer->device->trace_context);
@@ -4610,6 +4735,7 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
    cmd_buffer->state.max_vbs_bound = 0;
 
    cmd_buffer->vsc_initialized = false;
+   cmd_buffer->vsc_size = 0;
    cmd_buffer->prev_fsr_is_null = false;
 
    ralloc_free(cmd_buffer->patchpoints_ctx);
@@ -4617,7 +4743,10 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
    cmd_buffer->patchpoints_ctx = NULL;
    cmd_buffer->pre_chain.patchpoints_ctx = NULL;
    util_dynarray_clear(&cmd_buffer->fdm_bin_patchpoints);
+   util_dynarray_clear(&cmd_buffer->lrz_patchpoints);
    util_dynarray_clear(&cmd_buffer->pre_chain.fdm_bin_patchpoints);
+   cmd_buffer->vis_stream_count_patchpoint = {};
+   cmd_buffer->init_can_skip = false;
    util_dynarray_clear(&cmd_buffer->vis_stream_patchpoints);
    util_dynarray_clear(&cmd_buffer->cb_control_points);
 
@@ -4626,16 +4755,18 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
       tu_bo_finish(cmd_buffer->device, *bo);
    }
 
-   mtx_lock(&cmd_buffer->device->vis_stream_suballocator_mtx);
-   util_dynarray_foreach (&cmd_buffer->vis_stream_cs_bos,
-                          struct tu_vis_stream_patchpoint_cs,
-                          bo) {
-      tu_suballoc_bo_free(&cmd_buffer->device->vis_stream_suballocator,
-                          &bo->cs_bo);
-      tu_suballoc_bo_free(&cmd_buffer->device->vis_stream_suballocator,
-                          &bo->fence_bo);
+   if (cmd_buffer->vis_stream_cs_bos.size) {
+      mtx_lock(&cmd_buffer->device->vis_stream_suballocator_mtx);
+      util_dynarray_foreach (&cmd_buffer->vis_stream_cs_bos,
+                             struct tu_vis_stream_patchpoint_cs,
+                             bo) {
+         tu_suballoc_bo_free(&cmd_buffer->device->vis_stream_suballocator,
+                             &bo->cs_bo);
+         tu_suballoc_bo_free(&cmd_buffer->device->vis_stream_suballocator,
+                             &bo->fence_bo);
+      }
+      mtx_unlock(&cmd_buffer->device->vis_stream_suballocator_mtx);
    }
-   mtx_unlock(&cmd_buffer->device->vis_stream_suballocator_mtx);
 
    util_dynarray_clear(&cmd_buffer->vis_stream_bos);
    util_dynarray_clear(&cmd_buffer->vis_stream_cs_bos);
@@ -4677,6 +4808,7 @@ tu_cmd_buffer_begin(struct tu_cmd_buffer *cmd_buffer,
    tu_cache_init(&cmd_buffer->state.cache);
    tu_cache_init(&cmd_buffer->state.renderpass_cache);
    cmd_buffer->usage_flags = pBeginInfo->flags;
+   cmd_buffer->init_can_skip = false;
 
    tu_cs_begin(&cmd_buffer->cs);
    tu_cs_begin(&cmd_buffer->draw_cs);
@@ -4860,39 +4992,43 @@ tu_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer,
                          const VkDeviceSize *pStrides)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
-   struct tu_cs cs;
 
-   cmd->state.max_vbs_bound = MAX2(
-      cmd->state.max_vbs_bound, firstBinding + bindingCount);
+   if (!bindingCount)
+      return;
 
    if (pStrides) {
       vk_cmd_set_vertex_binding_strides(&cmd->vk, firstBinding, bindingCount,
                                         pStrides);
    }
 
-   cmd->state.vertex_buffers.size = 4 * cmd->state.max_vbs_bound;
-   cmd->state.vertex_buffers.iova =
-      tu_cs_draw_state(&cmd->sub_cs, &cs, cmd->state.vertex_buffers.size).iova;
+   bool changed = false;
+   if (firstBinding + bindingCount > cmd->state.max_vbs_bound) {
+      cmd->state.max_vbs_bound = firstBinding + bindingCount;
+      changed = true;
+   }
 
    for (uint32_t i = 0; i < bindingCount; i++) {
-      if (pBuffers[i] == VK_NULL_HANDLE) {
-         cmd->state.vb[firstBinding + i].base = 0;
-         cmd->state.vb[firstBinding + i].size = 0;
-      } else {
+      uint64_t base = 0;
+      uint32_t size = 0;
+      if (pBuffers[i] != VK_NULL_HANDLE) {
          struct tu_buffer *buf = tu_buffer_from_handle(pBuffers[i]);
-         cmd->state.vb[firstBinding + i].base = vk_buffer_address(&buf->vk, pOffsets[i]);
-         cmd->state.vb[firstBinding + i].size =
-            vk_buffer_range(&buf->vk, pOffsets[i], pSizes ? pSizes[i] : VK_WHOLE_SIZE);
+         base = vk_buffer_address(&buf->vk, pOffsets[i]);
+         size = vk_buffer_range(&buf->vk, pOffsets[i], pSizes ? pSizes[i] : VK_WHOLE_SIZE);
+      }
+      if (cmd->state.vb[firstBinding + i].base != base || cmd->state.vb[firstBinding + i].size != size) {
+         cmd->state.vb[firstBinding + i].base = base;
+         cmd->state.vb[firstBinding + i].size = size;
+         changed = true;
       }
    }
 
-   for (uint32_t i = 0; i < cmd->state.max_vbs_bound; i++) {
-      tu_cs_emit_regs(&cs,
-                      A6XX_VFD_VERTEX_BUFFER_BASE(i, .qword = cmd->state.vb[i].base),
-                      A6XX_VFD_VERTEX_BUFFER_SIZE(i, cmd->state.vb[i].size));
+   /* Defer sub_cs emission until draw time so redundant binds are skipped and
+    * multiple slot binds before a draw share a single draw state.
+    */
+   if (changed) {
+      cmd->state.vertex_buffers = {};
+      cmd->state.dirty |= TU_CMD_DIRTY_VERTEX_BUFFERS;
    }
-
-   cmd->state.dirty |= TU_CMD_DIRTY_VERTEX_BUFFERS;
 }
 
 template <chip CHIP>
@@ -5066,18 +5202,23 @@ tu_bind_descriptor_sets(struct tu_cmd_buffer *cmd,
          dynamic_offset_offset += layout->set[i].layout->dynamic_offset_size;
    }
 
+   bool sets_unchanged = true;
    for (unsigned i = 0; i < info->descriptorSetCount; ++i) {
       unsigned idx = i + info->firstSet;
       VK_FROM_HANDLE(tu_descriptor_set, set, info->pDescriptorSets[i]);
+      uint64_t new_iova = set ? (set->va | BINDLESS_DESCRIPTOR_64B) : 0;
 
-      descriptors_state->sets[idx] = set;
-      descriptors_state->set_iova[idx] = set ?
-         (set->va | BINDLESS_DESCRIPTOR_64B) : 0;
+      if (descriptors_state->sets[idx] != set ||
+          descriptors_state->set_iova[idx] != new_iova) {
+         sets_unchanged = false;
+         descriptors_state->sets[idx] = set;
+         descriptors_state->set_iova[idx] = new_iova;
 
-      /* Compute consts are emitted on every dispatch. */
-      if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS && cmd->state.program &&
-          cmd->state.program->uses_bindless_base_addrs)
-         cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
+         /* Compute consts are emitted on every dispatch. */
+         if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS && cmd->state.program &&
+             cmd->state.program->uses_bindless_base_addrs)
+            cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
+      }
 
       if (!set)
          continue;
@@ -5197,6 +5338,8 @@ tu_bind_descriptor_sets(struct tu_cmd_buffer *cmd,
              descriptors_state->max_dynamic_offset_size);
       assert(reserved_set_idx >= 0); /* reserved set must be bound */
       descriptors_state->set_iova[reserved_set_idx] = dynamic_desc_set.iova | BINDLESS_DESCRIPTOR_64B;
+   } else if (sets_unchanged) {
+      return;
    }
 
    tu_dirty_desc_sets(cmd, bind_point);
@@ -5635,11 +5778,49 @@ tu_clean_all_pending(struct tu_cache_state *cache)
    cache->pending_flush_bits &= ~TU_CMD_FLAG_ALL_CLEAN;
 }
 
+static bool
+tu_cmd_buffer_is_empty_primary(struct tu_cmd_buffer *cmd_buffer)
+{
+   return cmd_buffer->init_can_skip &&
+          cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+          !cmd_buffer->state.pass &&
+          cmd_buffer->state.suspend_resume == SR_NONE &&
+          cmd_buffer->cs.entry_count == cmd_buffer->init_cs_entry_count &&
+          cmd_buffer->cs.cur == cmd_buffer->init_cs_cur &&
+          !cmd_buffer->state.cache.flush_bits &&
+          /* BitmaskEnum has multiple implicit conversions and no operator==. */
+          static_cast<uint32_t>(cmd_buffer->state.cache.pending_flush_bits) ==
+             static_cast<uint32_t>(cmd_buffer->init_pending_flush_bits) &&
+          !u_trace_enabled(&cmd_buffer->device->trace_context) &&
+          !u_trace_has_points(&cmd_buffer->trace) &&
+          !TU_DEBUG_START(CHECK_CMD_BUFFER_STATUS) &&
+          tu_cs_get_status(&cmd_buffer->cs) == VK_SUCCESS;
+}
+
 template <chip CHIP>
 VKAPI_ATTR VkResult VKAPI_CALL
 tu_EndCommandBuffer(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd_buffer, commandBuffer);
+
+   /* Drop tu_init_hw and skip the trailing CCU clean when a primary command
+    * buffer recorded no GPU commands and no pending cache/barrier changes.
+    * Earlier primary command buffers already clean CCU on end and later ones
+    * invalidate caches in tu_init_hw, so an empty submit only needs queue
+    * synchronization in the kernel backend.
+    */
+   if (tu_cmd_buffer_is_empty_primary(cmd_buffer)) {
+      assert(tu_cs_is_empty(&cmd_buffer->draw_cs) && !cmd_buffer->draw_cs.entry_count);
+      assert(tu_cs_is_empty(&cmd_buffer->draw_epilogue_cs) && !cmd_buffer->draw_epilogue_cs.entry_count);
+      tu_cs_end(&cmd_buffer->cs);
+      /* Do not count the discarded tu_init_hw preamble as a recording. */
+      tu_cs_reset(&cmd_buffer->cs, false, false);
+      cmd_buffer->vis_stream_count_patchpoint = {};
+      util_dynarray_clear(&cmd_buffer->cb_control_points);
+      tu_cs_end(&cmd_buffer->draw_cs);
+      tu_cs_end(&cmd_buffer->draw_epilogue_cs);
+      goto check_status;
+   }
 
    /* We currently flush CCU at the end of the command buffer, like
     * what the blob does. There's implicit synchronization around every
@@ -5692,6 +5873,7 @@ tu_EndCommandBuffer(VkCommandBuffer commandBuffer)
    tu_cs_end(&cmd_buffer->draw_cs);
    tu_cs_end(&cmd_buffer->draw_epilogue_cs);
 
+check_status:
    for (struct tu_cs *cs : { &cmd_buffer->cs, &cmd_buffer->draw_cs, &cmd_buffer->draw_epilogue_cs,
                              &cmd_buffer->tile_store_cs, &cmd_buffer->sub_cs }) {
       VkResult result = tu_cs_get_status(cs);
@@ -5805,6 +5987,12 @@ tu_pipeline_update_rp_state(struct tu_cmd_state *cmd_state)
    }
 }
 
+static inline bool
+tu_draw_state_equal(struct tu_draw_state lhs, struct tu_draw_state rhs)
+{
+   return lhs.iova == rhs.iova && lhs.size == rhs.size && lhs.writeable == rhs.writeable;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
                    VkPipelineBindPoint pipelineBindPoint,
@@ -5825,8 +6013,52 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
    assert(pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS);
 
    struct tu_graphics_pipeline *gfx_pipeline = tu_pipeline_to_graphics(pipeline);
-   cmd->state.dirty |= TU_CMD_DIRTY_DESC_SETS | TU_CMD_DIRTY_SHADER_CONSTS |
-                       TU_CMD_DIRTY_VS_PARAMS | TU_CMD_DIRTY_PROGRAM;
+   const bool emit_draw_states = !(cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE);
+   const struct tu_graphics_pipeline *old_pipeline =
+      emit_draw_states ? cmd->state.gfx_pipeline : NULL;
+   const struct tu_pipeline *old_base = old_pipeline ? &old_pipeline->base : NULL;
+   const struct tu_program_state *old_program = cmd->state.program;
+   const struct tu_draw_state old_prim_order_gmem = cmd->state.prim_order_gmem;
+
+   bool old_has_tcs = false;
+   bool old_has_tes = false;
+   bool old_has_gs = false;
+   if (emit_draw_states) {
+      old_has_tcs =
+         cmd->state.shaders[MESA_SHADER_TESS_CTRL] && cmd->state.shaders[MESA_SHADER_TESS_CTRL]->variant;
+      old_has_tes =
+         cmd->state.shaders[MESA_SHADER_TESS_EVAL] && cmd->state.shaders[MESA_SHADER_TESS_EVAL]->variant;
+      old_has_gs =
+         cmd->state.shaders[MESA_SHADER_GEOMETRY] && cmd->state.shaders[MESA_SHADER_GEOMETRY]->variant;
+   }
+
+   const bool config_changed =
+      !old_program ||
+      !tu_draw_state_equal(old_program->config_state, pipeline->program.config_state);
+
+   /* Only dirty shader constants, VS params, and program draw states when
+    * switching between pipelines whose shaders or push-constant layout differ;
+    * pipelines differing only in fixed-function state (e.g. depth/blend/rast)
+    * can reuse the already-bound program and constant draw states.
+    */
+   if (config_changed ||
+       !old_base ||
+       memcmp(old_base->shaders, pipeline->shaders, sizeof(pipeline->shaders)) != 0 ||
+       memcmp(&old_base->program.shared_consts, &pipeline->program.shared_consts,
+              sizeof(pipeline->program.shared_consts)) != 0) {
+      cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
+   }
+   if (config_changed || !old_base ||
+       old_base->shaders[MESA_SHADER_VERTEX] != pipeline->shaders[MESA_SHADER_VERTEX])
+      cmd->state.dirty |= TU_CMD_DIRTY_VS_PARAMS;
+   if (config_changed ||
+       !tu_draw_state_equal(old_program->vs_state, pipeline->program.vs_state) ||
+       !tu_draw_state_equal(old_program->fs_state, pipeline->program.fs_state) ||
+       !tu_draw_state_equal(old_program->vpc_state, pipeline->program.vpc_state)) {
+      cmd->state.dirty |= TU_CMD_DIRTY_PROGRAM;
+   }
+   if (cmd->state.load_state.size || pipeline->load_state.size)
+      cmd->state.dirty |= TU_CMD_DIRTY_DESC_SETS_LOAD;
 
    tu_bind_vs(cmd, pipeline->shaders[MESA_SHADER_VERTEX]);
    tu_bind_tcs(cmd, pipeline->shaders[MESA_SHADER_TESS_CTRL]);
@@ -5863,6 +6095,9 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
          cmd->state.lrz_blend_status = pipeline->lrz_blend.lrz_blend_status;
          cmd->state.dirty |= TU_CMD_DIRTY_LRZ;
       }
+      cmd->state.dirty_blend_lrz = false;
+   } else if (cmd->state.pipeline_blend_lrz) {
+      cmd->state.dirty_blend_lrz = true;
    }
    cmd->state.pipeline_blend_lrz = pipeline->lrz_blend.valid;
 
@@ -5871,11 +6106,17 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
          cmd->state.disable_fs = pipeline->disable_fs.disable_fs;
          cmd->state.dirty |= TU_CMD_DIRTY_RAST | TU_CMD_DIRTY_LRZ;
       }
+   } else if (cmd->state.pipeline_disable_fs) {
+      cmd->state.dirty |= TU_CMD_DIRTY_DISABLE_FS;
    }
    cmd->state.pipeline_disable_fs = pipeline->disable_fs.valid;
 
-   if (pipeline->bandwidth.valid)
+   if (pipeline->bandwidth.valid) {
       cmd->state.bandwidth = pipeline->bandwidth;
+      cmd->state.dirty_bandwidth = false;
+   } else if (cmd->state.pipeline_bandwidth) {
+      cmd->state.dirty_bandwidth = true;
+   }
    cmd->state.pipeline_bandwidth = pipeline->bandwidth.valid;
 
    /* Ignore pipeline's enabled depth/stencil state if render pass doesn't provide
@@ -5894,28 +6135,98 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
    /* note: this also avoids emitting draw states before renderpass clears,
     * which may use the 3D clear path (for MSAA cases)
     */
-   if (!(cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE)) {
+   if (emit_draw_states) {
       struct tu_cs *cs = &cmd->draw_cs;
+      /* Active shader draw states contain CP_LOAD_STATE packets that are
+       * invalidated when PROGRAM_CONFIG changes, so only skip re-emitting
+       * HS/DS/GS when both the previous and new stages are empty and share the
+       * same draw state.
+       */
+      const bool new_has_tcs =
+         pipeline->shaders[MESA_SHADER_TESS_CTRL] && pipeline->shaders[MESA_SHADER_TESS_CTRL]->variant;
+      const bool new_has_tes =
+         pipeline->shaders[MESA_SHADER_TESS_EVAL] && pipeline->shaders[MESA_SHADER_TESS_EVAL]->variant;
+      const bool new_has_gs =
+         pipeline->shaders[MESA_SHADER_GEOMETRY] && pipeline->shaders[MESA_SHADER_GEOMETRY]->variant;
+      const bool emit_cfg = config_changed;
+      const bool emit_vs =
+         emit_cfg || !tu_draw_state_equal(old_program->vs_state, pipeline->program.vs_state);
+      const bool emit_vs_bin =
+         emit_cfg || !tu_draw_state_equal(old_program->vs_binning_state, pipeline->program.vs_binning_state);
+      const bool emit_hs =
+         emit_cfg || old_has_tcs || new_has_tcs ||
+         !tu_draw_state_equal(old_program->hs_state, pipeline->program.hs_state);
+      const bool emit_ds =
+         emit_cfg || old_has_tes || new_has_tes ||
+         !tu_draw_state_equal(old_program->ds_state, pipeline->program.ds_state);
+      const bool emit_gs =
+         emit_cfg || old_has_gs || new_has_gs ||
+         !tu_draw_state_equal(old_program->gs_state, pipeline->program.gs_state);
+      const bool emit_gs_bin =
+         emit_cfg || old_has_gs || new_has_gs ||
+         !tu_draw_state_equal(old_program->gs_binning_state, pipeline->program.gs_binning_state);
+      const bool emit_fs =
+         emit_cfg || !tu_draw_state_equal(old_program->fs_state, pipeline->program.fs_state);
+      const bool emit_vpc =
+         emit_cfg || !tu_draw_state_equal(old_program->vpc_state, pipeline->program.vpc_state);
+      const bool emit_prim_gmem =
+         emit_cfg || !tu_draw_state_equal(old_prim_order_gmem, pipeline->prim_order.state_gmem);
 
-      tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3 * (10 + util_bitcount(set_state_mask)));
-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_PROGRAM_CONFIG, pipeline->program.config_state);
-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS, pipeline->program.vs_state);
-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS_BINNING, pipeline->program.vs_binning_state);
-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_HS, pipeline->program.hs_state);
-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DS, pipeline->program.ds_state);
-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_GS, pipeline->program.gs_state);
-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_GS_BINNING, pipeline->program.gs_binning_state);
-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_FS, pipeline->program.fs_state);
-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VPC, pipeline->program.vpc_state);
-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_PRIM_MODE_GMEM, pipeline->prim_order.state_gmem);
+      uint32_t emit_dyn_mask = 0;
+      u_foreach_bit(i, set_state_mask) {
+         if (!old_base || !(old_base->set_state_mask & (1u << i)) ||
+             !tu_draw_state_equal(cmd->state.dynamic_state[i], pipeline->dynamic_state[i])) {
+            emit_dyn_mask |= 1u << i;
+            cmd->state.dynamic_state[i] = pipeline->dynamic_state[i];
+         }
+      }
 
+      const uint32_t total_states =
+         emit_cfg + emit_vs + emit_vs_bin + emit_hs + emit_ds + emit_gs + emit_gs_bin +
+         emit_fs + emit_vpc + emit_prim_gmem + util_bitcount(emit_dyn_mask);
+
+      if (total_states > 0) {
+         tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3 * total_states);
+         if (emit_cfg)
+            tu_cs_emit_draw_state(cs, TU_DRAW_STATE_PROGRAM_CONFIG, pipeline->program.config_state);
+         if (emit_vs)
+            tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS, pipeline->program.vs_state);
+         if (emit_vs_bin)
+            tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS_BINNING, pipeline->program.vs_binning_state);
+         if (emit_hs)
+            tu_cs_emit_draw_state(cs, TU_DRAW_STATE_HS, pipeline->program.hs_state);
+         if (emit_ds)
+            tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DS, pipeline->program.ds_state);
+         if (emit_gs)
+            tu_cs_emit_draw_state(cs, TU_DRAW_STATE_GS, pipeline->program.gs_state);
+         if (emit_gs_bin)
+            tu_cs_emit_draw_state(cs, TU_DRAW_STATE_GS_BINNING, pipeline->program.gs_binning_state);
+         if (emit_fs)
+            tu_cs_emit_draw_state(cs, TU_DRAW_STATE_FS, pipeline->program.fs_state);
+         if (emit_vpc)
+            tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VPC, pipeline->program.vpc_state);
+         if (emit_prim_gmem)
+            tu_cs_emit_draw_state(cs, TU_DRAW_STATE_PRIM_MODE_GMEM, pipeline->prim_order.state_gmem);
+
+         u_foreach_bit(i, emit_dyn_mask)
+            tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DYNAMIC + i, pipeline->dynamic_state[i]);
+      }
+   } else {
       u_foreach_bit(i, set_state_mask)
-         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DYNAMIC + i, pipeline->dynamic_state[i]);
+         cmd->state.dynamic_state[i] = pipeline->dynamic_state[i];
    }
 
-   cmd->state.pipeline_draw_states = set_state_mask;
-   u_foreach_bit(i, set_state_mask)
-      cmd->state.dynamic_state[i] = pipeline->dynamic_state[i];
+   cmd->state.gfx_pipeline = gfx_pipeline;
+
+   /* Re-emit any draw state slot leaving static pipeline control, even when
+    * the previous pipeline did not clear the corresponding dynamic set bits
+    * (for example, dummy color-blend state on a depth-only pipeline).
+    */
+   if (!old_base || old_base->set_state_mask != set_state_mask) {
+      cmd->state.dirty_dynamic_states =
+         (cmd->state.dirty_dynamic_states | cmd->state.pipeline_draw_states) & ~set_state_mask;
+      cmd->state.pipeline_draw_states = set_state_mask;
+   }
 
    if (pipeline->shaders[MESA_SHADER_FRAGMENT]->fs.has_fdm !=
        cmd->state.has_fdm) {
@@ -6525,12 +6836,19 @@ tu_render_pass_state_merge(struct tu_cmd_buffer *cmd, const struct tu_render_pas
    dst->lrz_disable_for_next_rp |= src->lrz_disable_for_next_rp;
    dst->lrz_write_disabled |= src->lrz_write_disabled;
    dst->draw_cs_writes_to_cond_pred |= src->draw_cs_writes_to_cond_pred;
+   dst->disable_ib2_skipping |= src->disable_ib2_skipping;
    dst->shared_viewport |= src->shared_viewport;
    dst->read_only_input_attachments |= src->read_only_input_attachments;
    dst->input_attachment_read_barrier |= src->input_attachment_read_barrier;
 
    dst->drawcall_bandwidth_per_sample_sum +=
       src->drawcall_bandwidth_per_sample_sum;
+   if (src->single_program) {
+      if (!dst->single_program)
+         dst->single_program = src->single_program;
+      else if (dst->single_program != src->single_program)
+         dst->single_program = UINT64_MAX;
+   }
    if (!dst->lrz_disable_reason && src->lrz_disable_reason) {
       dst->lrz_disable_reason = src->lrz_disable_reason;
       dst->lrz_disabled_at_draw =
@@ -6790,7 +7108,7 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
             tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
 
             /* Make BV wait for updates on BR to land */
-            if (cmd->device->physical_device->info->chip >= 7) {
+            if (cmd->device->physical_device->info->chip >= 7 && cmd->device->physical_device->info->props.has_bv) {
                tu_cs_emit_pkt7(cs, CP_THREAD_CONTROL, 1);
                tu_cs_emit(cs, CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
                               CP_THREAD_CONTROL_0_SYNC_THREADS);
@@ -6911,6 +7229,7 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
       cmd->state.index_size = secondary->state.index_size; /* for restart index update */
    }
    cmd->state.dirty = ~0u; /* TODO: set dirty only what needs to be */
+   cmd->state.gfx_pipeline = NULL;
 
    if (!cmd->state.lrz.gpu_dir_tracking && cmd->state.pass) {
       /* After a secondary command buffer is executed, LRZ is not valid
@@ -7106,10 +7425,29 @@ tu_emit_subpass_begin_sysmem(struct tu_cmd_buffer *cmd)
 
    tu6_emit_sysmem_unresolves<CHIP>(cmd, cs, cmd->state.subpass);
 
+   uint32_t clear_flags = 0;
+   uint32_t pre_flushed_ccu = 0;
    for (uint32_t i = 0; i < cmd->state.pass->attachment_count; ++i) {
       struct tu_render_pass_attachment *att = &cmd->state.pass->attachments[i];
       if (att->clear_mask && att->first_subpass_idx == subpass_idx)
-         tu_clear_sysmem_attachment<CHIP>(cmd, cs, i);
+         clear_flags |= tu_clear_sysmem_attachment<CHIP>(cmd, cs, i, &pre_flushed_ccu);
+   }
+
+   /* Flush CCU color/depth once for all initial sysmem clears in this subpass
+    * so subsequent draws see cleared color, depth/stencil, and UBWC flag data
+    * without a per-attachment WFI.
+    */
+   if (clear_flags) {
+      tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_COLOR);
+      if (clear_flags & (TU_SYSMEM_CLEAR_COLOR | TU_SYSMEM_CLEAR_UBWC_FLAG))
+         tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_INVALIDATE_COLOR);
+      if (clear_flags & TU_SYSMEM_CLEAR_DS) {
+         tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_DEPTH);
+         tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_INVALIDATE_DEPTH);
+      }
+      if (clear_flags & TU_SYSMEM_CLEAR_UBWC_FLAG)
+         tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
+      tu_cs_emit_wfi(cs);
    }
 
    if (!subpass->custom_resolve)
@@ -7231,8 +7569,10 @@ tu_emit_subpass_custom_resolve(struct tu_cmd_buffer *cmd)
 
       /* Disable foveation offset here. It's not necessary for custom resolve.
        */
-      tu_cs_emit_regs(cs, GRAS_BIN_FOVEAT(CHIP));
-      tu_cs_emit_regs(cs, RB_BIN_FOVEAT(CHIP));
+      if (cmd->device->physical_device->info->props.has_hw_bin_scaling) {
+         tu_cs_emit_regs(cs, GRAS_BIN_FOVEAT(CHIP));
+         tu_cs_emit_regs(cs, RB_BIN_FOVEAT(CHIP));
+      }
    } else {
       tu_cond_exec_start(cs, CP_COND_EXEC_0_RENDER_MODE_GMEM);
 
@@ -7243,21 +7583,20 @@ tu_emit_subpass_custom_resolve(struct tu_cmd_buffer *cmd)
       tu_cond_exec_end(cs);
    }
 
-   /* With FDM and non-subsampled images, we switch from rendering space to
-    * framebuffer space in the custom resolve subpass when not in the binning
+   /* With FDM, we switch from rendering space to framebuffer space (or
+    * subsampled space) in the custom resolve subpass when not in the binning
     * pass because we are writing directly to the user-visible attachment. We
     * already aren't relying on the window scissor whenever FDM is enabled,
-    * but it can get in the way if FDM offset is being used because it is
-    * specified in rendering space, so the origin is shifted to the right and
-    * down compared to the framebuffer-space bin coordinates and part of the
-    * bin gets incorrectly clipped. Just disable it here by setting it to the
-    * entire framebuffer. Add an extra tile size for when we are in the
-    * binning pass and still using rendering space.
+    * but when HW bin scaling is not active it is still set to a single
+    * unmerged rendering-space tile, which clips merged bins, subsampled bins
+    * shifted for borders/aprons, and bins shifted by FDM offset. Disable it
+    * here by setting it to the entire framebuffer, plus an extra tile size
+    * for when we are in the binning pass and still using rendering space (or
+    * for FDM-offset subsampled border overflow).
     */
-   if (tu_enable_fdm_offset(cmd)) {
-      tu6_emit_window_scissor<CHIP>(cs, 0, 0,
-                                    fb->width + tiling->tile0.width - 1,
-                                    fb->height + tiling->tile0.height - 1);
+   if (cmd->state.fdm_enabled) {
+      tu6_emit_window_scissor<CHIP>(cs, 0, 0, MIN2(fb->width + tiling->tile0.width, MAX_VIEWPORT_SIZE) - 1,
+                                    MIN2(fb->height + tiling->tile0.height, MAX_VIEWPORT_SIZE) - 1);
    }
 
    /* If FDM is enabled, we need to re-emit all FDM-related state. */
@@ -7281,6 +7620,8 @@ tu_emit_custom_resolve_end(struct tu_cmd_buffer *cmd)
 
    if (!subpass->custom_resolve)
       return;
+
+   cmd->state.rp.disable_ib2_skipping = true;
 
    if (subpass->color_count)
       tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_COLOR);
@@ -7399,15 +7740,20 @@ tu_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
    cmd->state.fdm_per_layer = pass->has_layered_fdm;
 
    if (pass->attachment_count > 0) {
-      VK_MULTIALLOC(ma);
-      vk_multialloc_add(&ma, &cmd->state.attachments,
-                        const struct tu_image_view *, pass->attachment_count);
-      vk_multialloc_add(&ma, &cmd->state.clear_values, VkClearValue,
-                        pass->attachment_count);
-      if (!vk_multialloc_alloc(&ma, &cmd->vk.pool->alloc,
-                               VK_SYSTEM_ALLOCATION_SCOPE_OBJECT)) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-         return;
+      if (pass->attachment_count <= ARRAY_SIZE(cmd->dynamic_clear_values)) {
+         cmd->state.attachments = cmd->dynamic_attachments;
+         cmd->state.clear_values = cmd->dynamic_clear_values;
+      } else {
+         VK_MULTIALLOC(ma);
+         vk_multialloc_add(&ma, &cmd->state.attachments,
+                           const struct tu_image_view *, pass->attachment_count);
+         vk_multialloc_add(&ma, &cmd->state.clear_values, VkClearValue,
+                           pass->attachment_count);
+         if (!vk_multialloc_alloc(&ma, &cmd->vk.pool->alloc,
+                                  VK_SYSTEM_ALLOCATION_SCOPE_OBJECT)) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+            return;
+         }
       }
    }
 
@@ -7467,8 +7813,6 @@ tu_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
                              &cmd->state.vk_mv,
                              pass, cmd->state.subpass);
    tu_renderpass_begin(cmd);
-
-   cmd->patchpoints_ctx = ralloc_context(NULL);
 
    tu_emit_subpass_begin<CHIP>(cmd);
 }
@@ -7834,6 +8178,34 @@ tu_CmdSetRenderingInputAttachmentIndicesKHR(
 }
 TU_GENX(tu_CmdSetRenderingInputAttachmentIndicesKHR);
 
+/* Returns true if some color attachment of a subpass before the given one
+ * isn't a color attachment of the given subpass.
+ */
+static bool
+tu_subpass_drops_color_attachments(const struct tu_render_pass *pass, const struct tu_subpass *subpass)
+{
+   for (const struct tu_subpass *prev = pass->subpasses; prev < subpass; prev++) {
+      for (uint32_t i = 0; i < prev->color_count; i++) {
+         const uint32_t a = prev->color_attachments[i].attachment;
+         if (a == VK_ATTACHMENT_UNUSED)
+            continue;
+
+         bool found = false;
+         for (uint32_t j = 0; j < subpass->color_count; j++) {
+            if (subpass->color_attachments[j].attachment == a) {
+               found = true;
+               break;
+            }
+         }
+
+         if (!found)
+            return true;
+      }
+   }
+
+   return false;
+}
+
 template <chip CHIP>
 static void
 tu_next_subpass_lrz(struct tu_cmd_buffer *cmd,
@@ -7857,6 +8229,13 @@ tu_next_subpass_lrz(struct tu_cmd_buffer *cmd,
     */
    if (new_subpass->depth_stencil_attachment.attachment != subpass->depth_stencil_attachment.attachment) {
       tu_lrz_disable_during_renderpass<CHIP>(cmd, "Depth/stencil attachment changed between subpasses");
+      return;
+   }
+
+   /* The same case as with TU_LRZ_BLEND_READS_DEST_OR_PARTIAL_WRITE. */
+   if (cmd->state.lrz.valid && !cmd->state.rp.lrz_write_disabled &&
+       tu_subpass_drops_color_attachments(cmd->state.pass, new_subpass)) {
+      tu_lrz_disable_write_for_rp(cmd, "Subpass without color attachments of earlier subpasses");
    }
 }
 
@@ -8506,9 +8885,14 @@ tu6_build_depth_plane_z_mode(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
 
    /* If there is explicit depth direction in FS writing gl_FragDepth
     * may be compatible with LRZ test.
+    *
+    * Without LRZ the same holds for the per-pixel test: a shader whose
+    * declared depth direction is safe for the compare op (force_late_z is
+    * false, see tu6_calculate_lrz_state) is tested early to reject and
+    * tested and written again late with the depth it writes.
     */
-   if (cmd->state.lrz.enabled && fs->variant->writes_pos &&
-       zmode == A6XX_EARLY_Z) {
+   if (fs->variant->writes_pos && zmode == A6XX_EARLY_Z &&
+       (cmd->state.lrz.enabled || (depth_test_enable && !cmd->state.lrz.force_late_z))) {
       zmode = A6XX_EARLY_Z_LATE_Z;
    }
 
@@ -8859,6 +9243,7 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
    /* Emit state first, because it's needed for bandwidth calculations */
    uint32_t dynamic_draw_state_dirty = 0;
    if (!BITSET_IS_EMPTY(cmd->vk.dynamic_graphics_state.dirty) ||
+       cmd->state.dirty_dynamic_states || cmd->state.dirty_blend_lrz || cmd->state.dirty_bandwidth ||
        (cmd->state.dirty & ~TU_CMD_DIRTY_COMPUTE_DESC_SETS)) {
       dynamic_draw_state_dirty = tu_emit_draw_state<CHIP>(cmd);
    }
@@ -8874,6 +9259,11 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
 
    /* Fill draw stats for autotuner */
    rp->drawcall_count++;
+   uint64_t prog_id = reinterpret_cast<uintptr_t>(program);
+   if (!rp->single_program)
+      rp->single_program = prog_id;
+   else if (rp->single_program != prog_id)
+      rp->single_program = UINT64_MAX;
 
    rp->drawcall_bandwidth_per_sample_sum +=
       cmd->state.bandwidth.color_bandwidth_per_sample;
@@ -8893,6 +9283,21 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
 
    if (cmd->state.dirty & TU_CMD_DIRTY_FS)
       tu_flush_dynamic_input_attachments<CHIP>(cmd);
+
+   if ((cmd->state.dirty & TU_CMD_DIRTY_RAST_ORDER) && cmd->state.raster_order_attachment_access) {
+      /* Going from no-rast-order to rast-order does not automatically
+       * synchronize attachment accesses, while the Vulkan spec requires an
+       * implicit framebuffer-local dependency with previous draws.
+       */
+      const struct tu_subpass_barrier barrier = {
+         .src_stage_mask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                           VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+         .dst_stage_mask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .src_access_mask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+         .dst_access_mask = VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT,
+      };
+      tu_subpass_barrier<CHIP>(cmd, &barrier, false);
+   }
 
    tu_emit_cache_flush_renderpass<CHIP>(cmd);
 
@@ -9025,8 +9430,12 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
       }
    }
 
-   if (dirty & TU_CMD_DIRTY_SHADER_CONSTS)
+   bool dirty_shader_consts = false;
+   if (dirty & TU_CMD_DIRTY_SHADER_CONSTS) {
+      uint16_t old_size = cmd->state.shader_const.size;
       cmd->state.shader_const = tu_emit_consts<CHIP>(cmd, false);
+      dirty_shader_consts = old_size || cmd->state.shader_const.size;
+   }
 
    if (dirty & TU_CMD_DIRTY_DESC_SETS)
       tu6_emit_descriptor_sets<CHIP>(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
@@ -9054,8 +9463,18 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
        BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
                    MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) ||
        (cmd->state.dirty & (TU_CMD_DIRTY_PROGRAM | TU_CMD_DIRTY_FDM))) {
+      uint16_t old_fs_params_size = cmd->state.fs_params.size;
       tu_emit_fs_params(cmd);
-      dirty_fs_params = true;
+      dirty_fs_params = old_fs_params_size || cmd->state.fs_params.size;
+   }
+
+   if ((dirty & TU_CMD_DIRTY_VERTEX_BUFFERS) && cmd->state.max_vbs_bound > 0 && cmd->state.vertex_buffers.size == 0) {
+      struct tu_cs vb_cs;
+      cmd->state.vertex_buffers = tu_cs_draw_state(&cmd->sub_cs, &vb_cs, 4 * cmd->state.max_vbs_bound);
+      for (uint32_t i = 0; i < cmd->state.max_vbs_bound; i++) {
+         tu_cs_emit_regs(&vb_cs, A6XX_VFD_VERTEX_BUFFER_BASE(i, .qword = cmd->state.vb[i].base),
+                         A6XX_VFD_VERTEX_BUFFER_SIZE(i, cmd->state.vb[i].size));
+      }
    }
 
    /* for the first draw in a renderpass, re-emit all the draw states
@@ -9097,22 +9516,23 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
       }
    } else {
       /* emit draw states that were just updated */
-      uint32_t draw_state_count =
-         util_bitcount(dynamic_draw_state_dirty) +
-         ((dirty & TU_CMD_DIRTY_SHADER_CONSTS) ? 1 : 0) +
-         ((dirty & TU_CMD_DIRTY_DESC_SETS) ? 1 : 0) +
-         ((dirty & TU_CMD_DIRTY_VERTEX_BUFFERS) ? 1 : 0) +
-         ((dirty & TU_CMD_DIRTY_VS_PARAMS) ? 1 : 0) +
-         (dirty_fs_params ? 1 : 0) +
-         (dirty_lrz ? 1 : 0);
+      const bool dirty_desc_sets_load =
+         (dirty & TU_CMD_DIRTY_DESC_SETS_LOAD) ||
+         ((dirty & TU_CMD_DIRTY_DESC_SETS) && cmd->state.load_state.size);
+      uint32_t draw_state_count = util_bitcount(dynamic_draw_state_dirty) + (dirty_shader_consts ? 1 : 0) +
+                                  (dirty_desc_sets_load ? 1 : 0) + ((dirty & TU_CMD_DIRTY_VERTEX_BUFFERS) ? 1 : 0) +
+                                  ((dirty & TU_CMD_DIRTY_VS_PARAMS) ? 1 : 0) + (dirty_fs_params ? 1 : 0) +
+                                  (dirty_lrz ? 1 : 0);
 
       if (draw_state_count > 0)
          tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3 * draw_state_count);
 
-      if (dirty & TU_CMD_DIRTY_SHADER_CONSTS)
+      if (dirty_shader_consts)
          tu_cs_emit_draw_state(cs, TU_DRAW_STATE_CONST, cmd->state.shader_const);
-      if (dirty & TU_CMD_DIRTY_DESC_SETS) {
-         /* tu6_emit_descriptor_sets emitted the cmd->state.desc_sets draw state. */
+      if (dirty_desc_sets_load) {
+         /* When TU_CMD_DIRTY_DESC_SETS is set, tu6_emit_descriptor_sets already
+          * emitted TU_DRAW_STATE_DESC_SETS.
+          */
          tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DESC_SETS_LOAD, cmd->state.load_state);
       }
       if (dirty & TU_CMD_DIRTY_VERTEX_BUFFERS)
@@ -10736,7 +11156,8 @@ tu_CmdEndRenderPass2(VkCommandBuffer commandBuffer,
       cmd_buffer->state.renderpass_cache.pending_flush_bits;
    TU_CALLX(cmd_buffer->device, tu_subpass_barrier)(cmd_buffer, &cmd_buffer->state.pass->end_barrier, true);
 
-   vk_free(&cmd_buffer->vk.pool->alloc, cmd_buffer->state.attachments);
+   if (cmd_buffer->state.attachments != cmd_buffer->dynamic_attachments)
+      vk_free(&cmd_buffer->vk.pool->alloc, cmd_buffer->state.attachments);
 
    tu_reset_render_pass(cmd_buffer);
 
@@ -10750,6 +11171,7 @@ tu_CmdEndRendering2EXT(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_cmd_buffer, cmd_buffer, commandBuffer);
 
    if (cmd_buffer->state.suspending) {
+      cmd_buffer->state.rp.disable_ib2_skipping = true;
       cmd_buffer->state.suspended_pass.lrz = cmd_buffer->state.lrz;
       cmd_buffer->state.suspended_pass.lrz_write_disabled = cmd_buffer->state.rp.lrz_write_disabled;
       /* Flush LRZ validity and sticky write-disable state across the
@@ -11109,10 +11531,12 @@ tu_CmdBeginConditionalRenderingEXT(VkCommandBuffer commandBuffer,
    struct tu_cs *cs = cmd->state.pass ? &cmd->draw_cs : &cmd->cs;
 
    /* Wait for any writes to the predicate to land */
-   if (cmd->state.pass)
+   if (cmd->state.pass) {
+      cmd->state.rp.disable_ib2_skipping = true;
       tu_emit_cache_flush_renderpass<CHIP>(cmd);
-   else
+   } else {
       tu_emit_cache_flush<CHIP>(cmd);
+   }
 
    VK_FROM_HANDLE(tu_buffer, buf, pConditionalRenderingBegin->buffer);
    uint64_t iova = vk_buffer_address(&buf->vk, pConditionalRenderingBegin->offset);
@@ -11125,7 +11549,8 @@ tu_CmdBeginConditionalRenderingEXT(VkCommandBuffer commandBuffer,
     * BR and BV use separate predicate values so that setting the predicate
     * doesn't have to be synchronized between them.
     */
-   if (CHIP >= A7XX) {
+   const bool has_bv = CHIP >= A7XX && cmd->device->physical_device->info->props.has_bv;
+   if (has_bv) {
       if (!cmd->state.pass) {
          tu_cs_emit_pkt7(cs, CP_THREAD_CONTROL, 1);
          tu_cs_emit(cs, CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BOTH));
@@ -11139,7 +11564,7 @@ tu_CmdBeginConditionalRenderingEXT(VkCommandBuffer commandBuffer,
    tu_cs_emit_qw(cs, global_iova(cmd, predicate));
    tu_cs_emit_qw(cs, iova);
 
-   if (CHIP >= A7XX) {
+   if (has_bv) {
       tu_cond_exec_end(cs);
       tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) |
                              CP_COND_REG_EXEC_0_BV);
@@ -11158,7 +11583,7 @@ tu_CmdBeginConditionalRenderingEXT(VkCommandBuffer commandBuffer,
 
    bool inv = pConditionalRenderingBegin->flags & VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT;
 
-   if (CHIP >= A7XX) {
+   if (has_bv) {
       tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) |
                              CP_COND_REG_EXEC_0_BR);
    }
@@ -11167,7 +11592,7 @@ tu_CmdBeginConditionalRenderingEXT(VkCommandBuffer commandBuffer,
                   CP_SET_DRAW_PREDICATE_0_TEST(inv ? EQ_0_PASS : NE_0_PASS));
    tu_cs_emit_qw(cs, global_iova(cmd, predicate));
 
-   if (CHIP >= A7XX) {
+   if (has_bv) {
       tu_cond_exec_end(cs);
       tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) |
                              CP_COND_REG_EXEC_0_BV);
@@ -11179,7 +11604,7 @@ tu_CmdBeginConditionalRenderingEXT(VkCommandBuffer commandBuffer,
    }
 
    /* Restore original BR thread after setting BOTH */
-   if (CHIP >= A7XX && !cmd->state.pass) {
+   if (has_bv && !cmd->state.pass) {
       tu7_set_thread_br_patchpoint(cmd, cs, false);
    }
 }
@@ -11193,9 +11618,13 @@ tu_CmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer)
 
    cmd->state.predication_active = false;
 
-   struct tu_cs *cs = cmd->state.pass ? &cmd->draw_cs : &cmd->cs;
+   if (cmd->state.pass)
+      cmd->state.rp.disable_ib2_skipping = true;
 
-   if (CHIP >= A7XX && !cmd->state.pass) {
+   struct tu_cs *cs = cmd->state.pass ? &cmd->draw_cs : &cmd->cs;
+   const bool sync_bv = CHIP >= A7XX && !cmd->state.pass && cmd->device->physical_device->info->props.has_bv;
+
+   if (sync_bv) {
       tu_cs_emit_pkt7(cs, CP_THREAD_CONTROL, 1);
       tu_cs_emit(cs, CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BOTH));
    }
@@ -11203,7 +11632,7 @@ tu_CmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer)
    tu_cs_emit_pkt7(cs, CP_DRAW_PRED_ENABLE_GLOBAL, 1);
    tu_cs_emit(cs, 0);
 
-   if (CHIP >= A7XX && !cmd->state.pass) {
+   if (sync_bv) {
       tu7_set_thread_br_patchpoint(cmd, cs, false);
    }
 }
@@ -11226,6 +11655,8 @@ tu_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
    struct tu_cs *cs = cmd->state.pass ? &cmd->draw_cs : &cmd->cs;
    struct tu_cache_state *cache =
       cmd->state.pass ? &cmd->state.renderpass_cache : &cmd->state.cache;
+   if (cmd->state.pass)
+      cmd->state.rp.disable_ib2_skipping = true;
 
    /* From the Vulkan 1.2.203 spec:
     *

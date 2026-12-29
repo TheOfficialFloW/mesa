@@ -83,9 +83,10 @@ enum tu_cmd_dirty_bits
    TU_CMD_DIRTY_TCS = BIT(17),
    TU_CMD_DIRTY_VS = BIT(18),
    TU_CMD_DIRTY_RAST = BIT(19),
+   TU_CMD_DIRTY_DESC_SETS_LOAD = BIT(20),
 
    /* all draw states were disabled and need to be re-enabled: */
-   TU_CMD_DIRTY_DRAW_STATE = BIT(20)
+   TU_CMD_DIRTY_DRAW_STATE = BIT(21)
 };
 
 /* There are only three cache domains we have to care about: the CCU, or
@@ -349,6 +350,12 @@ struct tu_render_pass_state
    /* Track whether conditional predicate for COND_REG_EXEC is changed in draw_cs */
    bool draw_cs_writes_to_cond_pred;
 
+   /* Set when draw_cs contains non-draw commands (such as CmdClearAttachments
+    * or in-render-pass queries/timestamps) that must not be skipped on empty
+    * tiles by CP_SKIP_IB2_ENABLE_GLOBAL.
+    */
+   bool disable_ib2_skipping;
+
    /* Track whether there has been a pipeline barrier in the subpass with an
     * INPUT_ATTACHMENT_READ destination access.
     */
@@ -360,6 +367,13 @@ struct tu_render_pass_state
    bool read_only_input_attachments;
 
    uint32_t drawcall_count;
+
+   /* Pointer identity of the single tu_program_state used across all draws in
+    * this render pass (0 before the first draw, UINT64_MAX once multiple
+    * distinct pipelines are drawn), so the autotuner can distinguish
+    * single-pipeline passes sharing a framebuffer.
+    */
+   uint64_t single_program;
 
    /* A calculated "draw cost" value for renderpass, which tries to
     * estimate the bandwidth-per-sample of all the draws according
@@ -497,6 +511,7 @@ struct tu_cmd_state
    struct tu_shader *shaders[MESA_SHADER_STAGES];
 
    const struct tu_program_state *program;
+   const struct tu_graphics_pipeline *gfx_pipeline;
 
    struct tu_render_pass_state rp;
 
@@ -630,13 +645,20 @@ struct tu_cmd_state
    bool raster_order_attachment_access;
    bool raster_order_attachment_access_valid;
    bool blit_cache_cleaned;
+   /* Whether tu_init_hw enabled A7XX concurrent resolve and unresolve. */
+   bool concurrent_resolve_enabled;
    VkImageAspectFlags pipeline_feedback_loops;
    bool pipeline_writes_shading_rate;
    bool pipeline_reads_shading_rate;
    bool pipeline_accesses_smask;
 
    bool pipeline_blend_lrz, pipeline_bandwidth, pipeline_disable_fs;
+   bool dirty_blend_lrz, dirty_bandwidth;
    uint32_t pipeline_draw_states;
+   /* Dynamic draw state slots that transitioned from pipeline-static back to
+    * dynamic and must be re-emitted before the next draw.
+    */
+   uint32_t dirty_dynamic_states;
 
    /* VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT and
     * VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT are allowed to run simultaniously,
@@ -730,6 +752,10 @@ struct tu_cmd_buffer
    struct util_dynarray vis_stream_cs_bos;
 
    struct util_dynarray cb_control_points;
+   /* CPU pointers to emitted GRAS_LRZ_CNTL / RB_LRZ_CNTL value dwords so
+    * pre-A650 GPUs can disable LRZ at RP end and skip slow LRZ clears.
+    */
+   struct util_dynarray lrz_patchpoints;
 
    VkCommandBufferUsageFlags usage_flags;
 
@@ -803,6 +829,13 @@ struct tu_cmd_buffer
    struct util_dynarray msrtss_color_temporaries;
    struct util_dynarray msrtss_depth_temporaries;
 
+   /* Occlusion query slots ended in the current render pass whose
+    * (end - begin) accumulation is deferred until the end of draws.
+    */
+   struct util_dynarray deferred_oq_iovas;
+   struct tu_cs_entry deferred_oq_arm_entry;
+   struct tu_cs_entry deferred_oq_accum_entry;
+
    uint32_t vsc_draw_strm_pitch;
    uint32_t vsc_prim_strm_pitch;
    uint32_t vsc_draw_strm_offset, vsc_draw_strm_size_offset;
@@ -811,6 +844,14 @@ struct tu_cmd_buffer
    bool vsc_initialized;
 
    bool prev_fsr_is_null;
+
+   /* Snapshot immediately after tu_init_hw so empty primary command buffers
+    * can skip submitting the preamble and trailing CCU clean.
+    */
+   uint32_t init_cs_entry_count;
+   uint32_t *init_cs_cur;
+   BITMASK_ENUM(tu_cmd_flush_bits) init_pending_flush_bits;
+   bool init_can_skip;
 };
 
 struct vk_device_dispatch_table;
@@ -997,6 +1038,8 @@ _tu_create_fdm_bin_patchpoint(struct tu_cmd_buffer *cmd,
                               void *state,
                               unsigned state_size)
 {
+   if (!cmd->patchpoints_ctx)
+      cmd->patchpoints_ctx = ralloc_context(NULL);
    void *data = ralloc_size(cmd->patchpoints_ctx, state_size);
    memcpy(data, state, state_size);
    assert(cs->writeable);

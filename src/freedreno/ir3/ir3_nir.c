@@ -1182,6 +1182,12 @@ ir3_nir_post_finalize(struct ir3_shader *shader)
    if (compiler->gen >= 6)
       OPT(s, ir3_nir_lower_ssbo_size, compiler->options.storage_16bit ? 1 : 2);
 
+   /* Hoist discards and their dependencies ahead of unrelated work (such as
+    * post-discard texture fetches) so killed quads can exit earlier.
+    */
+   if (s->info.stage == MESA_SHADER_FRAGMENT && s->info.fs.uses_discard)
+      OPT(s, nir_opt_move_discards_to_top);
+
    struct ir3_optimize_options optimize_options = {};
    ir3_optimize_loop(compiler, &optimize_options, s);
 }

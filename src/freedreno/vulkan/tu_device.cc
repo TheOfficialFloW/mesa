@@ -27,6 +27,7 @@
 #include "util/driconf.h"
 #include "util/hex.h"
 #include "util/os_misc.h"
+#include "util/os_time.h"
 #include "util/u_atomic.h"
 #include "util/u_debug.h"
 #include "util/u_process.h"
@@ -322,6 +323,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_zero_initialize_workgroup_memory = true,
 
       .EXT_4444_formats = true,
+      .EXT_astc_decode_mode = device->info->chip == 7,
       .EXT_attachment_feedback_loop_dynamic_state = true,
       .EXT_attachment_feedback_loop_layout = true,
       .EXT_border_color_swizzle = true,
@@ -339,6 +341,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_descriptor_buffer = true,
       .EXT_descriptor_indexing = true,
       .EXT_device_address_binding_report = true,
+      .EXT_device_fault = device->has_device_fault,
       .EXT_device_memory_report = true,
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
       .EXT_display_control = true,
@@ -347,6 +350,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_extended_dynamic_state = true,
       .EXT_extended_dynamic_state2 = true,
       .EXT_extended_dynamic_state3 = true,
+      .EXT_external_memory_acquire_unmodified = true,
       .EXT_external_memory_dma_buf = true,
       .EXT_filter_cubic = device->info->props.has_tex_filter_cubic,
       .EXT_fragment_density_map = true,
@@ -381,6 +385,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_physical_device_drm = !is_kgsl(device->instance),
       .EXT_pipeline_creation_cache_control = true,
       .EXT_pipeline_creation_feedback = true,
+      .EXT_pipeline_protected_access = true,
       .EXT_pipeline_robustness = true,
 #ifdef TU_USE_WSI_PLATFORM
       .EXT_present_timing = has_calibrated_timestamps,
@@ -439,7 +444,9 @@ get_device_extensions(const struct tu_physical_device *device,
       .QCOM_multiview_per_view_viewports =
          device->info->props.has_per_view_viewport,
       .QCOM_render_pass_shader_resolve = true,
+      .QCOM_render_pass_store_ops = true,
       .QCOM_rotated_copy_commands = true,
+      .QCOM_tile_properties = !TU_DEBUG(DYNAMIC),
       .VALVE_buffer_device_address_allocation_alignment =
          device->has_iova_align,
       .VALVE_fragment_density_map_layered = device->info->props.has_hw_multiview,
@@ -738,6 +745,10 @@ tu_get_features(struct tu_physical_device *pdevice,
    /* VK_EXT_device_address_binding_report */
    features->reportAddressBinding = true;
 
+   /* VK_EXT_device_fault */
+   features->deviceFaultEXT = pdevice->has_device_fault;
+   features->deviceFaultVendorBinaryEXT = false;
+
    /* VK_EXT_device_memory_report */
    features->deviceMemoryReport = true;
 
@@ -842,6 +853,9 @@ tu_get_features(struct tu_physical_device *pdevice,
 
    /* VK_EXT_non_seamless_cube_map */
    features->nonSeamlessCubeMap = true;
+
+   /* VK_EXT_pipeline_protected_access */
+   features->pipelineProtectedAccess = true;
 
    /* VK_EXT_pipeline_robustness */
    features->pipelineRobustness = true;
@@ -952,6 +966,9 @@ tu_get_features(struct tu_physical_device *pdevice,
    /* VK_EXT_multisampled_render_to_single_sampled */
    features->multisampledRenderToSingleSampled = true;
 
+   /* VK_EXT_astc_decode_mode */
+   features->decodeModeSharedExponent = false;
+
    /* VK_EXT_custom_resolve */
    features->customResolve = true;
 
@@ -960,6 +977,9 @@ tu_get_features(struct tu_physical_device *pdevice,
 
    /* QCOM_multiview_per_view_render_areas */
    features->multiviewPerViewRenderAreas = true;
+
+   /* VK_QCOM_tile_properties */
+   features->tileProperties = pdevice->vk.supported_extensions.QCOM_tile_properties;
 
 #ifdef TU_USE_WSI_PLATFORM
    /* VK_EXT_present_timing */
@@ -1001,7 +1021,8 @@ tu_get_physical_device_properties_1_1(struct tu_physical_device *pdevice,
 
    p->pointClippingBehavior = VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES;
    p->maxMultiviewViewCount = MAX_VIEWS;
-   p->maxMultiviewInstanceIndex = INT_MAX;
+   p->maxMultiviewInstanceIndex =
+      pdevice->info->props.has_hw_multiview ? UINT32_MAX : INT_MAX;
    p->protectedNoFault = false;
    /* Our largest descriptors are 2 texture descriptors, or a texture and
     * sampler descriptor.
@@ -1145,8 +1166,7 @@ tu_get_physical_device_properties_1_3(struct tu_physical_device *pdevice,
       pdevice->info->props.has_dp2acc ||
       pdevice->info->props.has_dp4acc;
    p->integerDotProduct4x8BitPackedSignedAccelerated =
-      pdevice->info->props.has_dp4acc &&
-      pdevice->info->props.has_compliant_dp4acc;
+      pdevice->info->props.has_dp4acc;
    p->integerDotProduct4x8BitPackedMixedSignednessAccelerated =
       pdevice->info->props.has_dp2acc ||
       pdevice->info->props.has_dp4acc;
@@ -1166,8 +1186,7 @@ tu_get_physical_device_properties_1_3(struct tu_physical_device *pdevice,
       pdevice->info->props.has_dp2acc ||
       pdevice->info->props.has_dp4acc;
    p->integerDotProductAccumulatingSaturating4x8BitPackedSignedAccelerated =
-      pdevice->info->props.has_dp4acc &&
-      pdevice->info->props.has_compliant_dp4acc;
+      pdevice->info->props.has_dp4acc;
    p->integerDotProductAccumulatingSaturating4x8BitPackedMixedSignednessAccelerated =
       pdevice->info->props.has_dp2acc ||
       pdevice->info->props.has_dp4acc;
@@ -1298,7 +1317,8 @@ tu_get_properties(struct tu_physical_device *pdevice,
    props->subPixelInterpolationOffsetBits = 4;
    props->maxFramebufferWidth = (1 << 14);
    props->maxFramebufferHeight = (1 << 14);
-   props->maxFramebufferLayers = (1 << (pdevice->info->props.is_a702 ? 8 : 10));
+   props->maxFramebufferLayers =
+      (1 << (pdevice->info->props.is_a702 ? 8 : (pdevice->info->chip >= 7 ? 11 : 10)));
    props->framebufferColorSampleCounts = sample_counts;
    props->framebufferDepthSampleCounts = sample_counts;
    props->framebufferStencilSampleCounts = sample_counts;
@@ -1317,7 +1337,7 @@ tu_get_properties(struct tu_physical_device *pdevice,
    props->maxCombinedClipAndCullDistances = 8;
    props->discreteQueuePriorities = 2;
    props->pointSizeRange[0] = 1;
-   props->pointSizeRange[1] = 4092;
+   props->pointSizeRange[1] = 4095;
    props->lineWidthRange[0] = pdevice->info->props.line_width_min;
    props->lineWidthRange[1] = pdevice->info->props.line_width_max;
    props->pointSizeGranularity = 	0.0625;
@@ -1805,6 +1825,18 @@ tu_physical_device_init(struct tu_physical_device *device,
       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
+   /* The Vulkan spec requires a memory type whose property flags are a
+    * strict subset of another's to come first, so the cached non-coherent
+    * type (DL|HV|HCa) must precede the cached-coherent one (DL|HV|HC|HCa).
+    */
+   if (device->has_cached_non_coherent_memory) {
+      device->memory.types[device->memory.type_count] =
+         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+         VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+      device->memory.type_count++;
+   }
+
    if (device->has_cached_coherent_memory) {
       device->memory.types[device->memory.type_count] =
          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
@@ -1816,14 +1848,6 @@ tu_physical_device_init(struct tu_physical_device *device,
           /* Retain this memory type index to override later. */
           device->preferred_uncached_as_cached_index = device->memory.type_count;
       }
-      device->memory.type_count++;
-   }
-
-   if (device->has_cached_non_coherent_memory) {
-      device->memory.types[device->memory.type_count] =
-         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
-         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-         VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
       device->memory.type_count++;
    }
 
@@ -1856,6 +1880,7 @@ tu_physical_device_init(struct tu_physical_device *device,
                                  "memory budget alloc fail");
       goto fail_free_name;
    }
+   simple_mtx_init(&device->mem_budget_mtx, mtx_plain);
 
    /* Provide fallback UBWC config values if the kernel doesn't support
     * providing them. This should match what the kernel programs.
@@ -1943,6 +1968,7 @@ tu_physical_device_init(struct tu_physical_device *device,
    return VK_SUCCESS;
 
 fail_release_budget:
+   simple_mtx_destroy(&device->mem_budget_mtx);
    vk_memory_budget_release(device->memory_budget);
 fail_free_name:
    vk_free(&instance->vk.alloc, const_cast<char *>(device->name));
@@ -1966,6 +1992,7 @@ tu_physical_device_finish(struct tu_physical_device *device)
    disk_cache_destroy(device->vk.disk_cache);
    vk_free(&device->instance->vk.alloc, const_cast<char *>(device->name));
 
+   simple_mtx_destroy(&device->mem_budget_mtx);
    vk_memory_budget_release(device->memory_budget);
 
    vk_physical_device_finish(&device->vk);
@@ -2177,6 +2204,47 @@ tu_get_system_heap_size(struct tu_physical_device *physical_device)
    return available_ram;
 }
 
+/* Cache available system memory for 100 ms so frequent heap budget queries
+ * (such as per-frame allocator updates) do not open and parse /proc/meminfo
+ * on every call. Adjust cached samples by the live heap usage delta so
+ * allocations and frees within the window are not double-counted.
+ */
+static bool
+tu_get_available_system_memory(struct tu_physical_device *physical_device,
+                               uint64_t heap_used, uint64_t *available)
+{
+   const int64_t cache_ttl_ns = 100000000; /* 100 ms */
+   const int64_t now = os_time_get_nano();
+
+   simple_mtx_lock(&physical_device->mem_budget_mtx);
+
+   const int64_t at = physical_device->mem_available_at;
+   if (at && (now <= at || now - at < cache_ttl_ns)) {
+      uint64_t cached = physical_device->mem_available;
+      uint64_t used_at_sample = physical_device->mem_used_at_sample;
+      if (heap_used >= used_at_sample) {
+         uint64_t delta = heap_used - used_at_sample;
+         *available = cached > delta ? cached - delta : 0;
+      } else {
+         uint64_t delta = used_at_sample - heap_used;
+         *available = UINT64_MAX - cached > delta ? cached + delta : UINT64_MAX;
+      }
+      simple_mtx_unlock(&physical_device->mem_budget_mtx);
+      return true;
+   }
+
+   if (!os_get_available_system_memory(available)) {
+      simple_mtx_unlock(&physical_device->mem_budget_mtx);
+      return false;
+   }
+
+   physical_device->mem_available = *available;
+   physical_device->mem_used_at_sample = heap_used;
+   physical_device->mem_available_at = now;
+   simple_mtx_unlock(&physical_device->mem_budget_mtx);
+   return true;
+}
+
 static inline VkDeviceSize
 tu_get_budget_memory(struct tu_physical_device *physical_device, uint64_t heap_used)
 {
@@ -2188,9 +2256,17 @@ tu_get_budget_memory(struct tu_physical_device *physical_device, uint64_t heap_u
     */
    const float percent = 0.9f;
 
-   return vk_physical_device_heap_budget_from_system(&physical_device->vk,
-                                                     percent, heap_size,
-                                                     heap_used);
+   uint64_t available;
+   if (!tu_get_available_system_memory(physical_device, heap_used, &available)) {
+      const void *log_objs[] = { static_cast<const void *>(&physical_device->vk) };
+      __vk_log(VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
+               VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT,
+               1, log_objs, __FILE__, __LINE__,
+               "Failed to query available system memory");
+      return 0;
+   }
+
+   return vk_physical_device_heap_budget(available, percent, heap_size, heap_used);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -2344,21 +2420,7 @@ tu_trace_record_ts(struct u_trace *ut, void *cs, void *timestamps,
    struct tu_suballoc_bo *bo = static_cast<struct tu_suballoc_bo *>(timestamps);
    struct tu_cs *ts_cs = static_cast<struct tu_cs *>(cs);
 
-   if (CHIP == A6XX) {
-      tu_cs_emit_pkt7(ts_cs, CP_EVENT_WRITE, 4);
-      tu_cs_emit(ts_cs, CP_EVENT_WRITE_0_EVENT(RB_DONE_TS) |
-                           CP_EVENT_WRITE_0_TIMESTAMP);
-      tu_cs_emit_qw(ts_cs, bo->iova + offset_B);
-      tu_cs_emit(ts_cs, 0x00000000);
-   } else {
-      tu_cs_emit_pkt7(ts_cs, CP_EVENT_WRITE7, 3);
-      tu_cs_emit(ts_cs, CP_EVENT_WRITE7_0(.event = RB_DONE_TS,
-                                          .write_src = EV_WRITE_ALWAYSON,
-                                          .write_dst = EV_DST_RAM,
-                                          .write_enabled = true)
-                           .value);
-      tu_cs_emit_qw(ts_cs, bo->iova + offset_B);
-   }
+   tu_cs_emit_rb_done_timestamp<CHIP>(ts_cs, bo->iova + offset_B);
 
    return true;
 }
@@ -3138,7 +3200,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
                                           tu_bo_ib1_flags(device)),
       "vis_stream_suballoc");
 
-   result = tu_bo_init_new(
+   result = tu_bo_init_new_cached(
       device, NULL, &device->global_bo, global_size,
       static_cast<enum tu_bo_alloc_flags>(TU_BO_ALLOC_ALLOW_DUMP |
                                           TU_BO_ALLOC_INTERNAL_RESOURCE),
@@ -4339,6 +4401,7 @@ tu_CreateFramebuffer(VkDevice _device,
    framebuffer->width = pCreateInfo->width;
    framebuffer->height = pCreateInfo->height;
    framebuffer->layers = pCreateInfo->layers;
+   framebuffer->subpass_count = pass->subpass_count;
    framebuffer->max_tile_w_constraint = ~0;
    framebuffer->max_tile_h_constraint = ~0;
 
@@ -4425,13 +4488,12 @@ tu_CreateFramebuffer(VkDevice _device,
    return VK_SUCCESS;
 }
 
-void
-tu_setup_dynamic_framebuffer(struct tu_cmd_buffer *cmd_buffer,
-                             const VkRenderingInfo *pRenderingInfo)
+static void
+tu_init_dynamic_framebuffer(struct tu_device *device,
+                            const struct tu_render_pass *pass,
+                            struct tu_framebuffer *framebuffer,
+                            const VkRenderingInfo *pRenderingInfo)
 {
-   struct tu_render_pass *pass = &cmd_buffer->dynamic_pass;
-   struct tu_framebuffer *framebuffer = &cmd_buffer->dynamic_framebuffer;
-
    framebuffer->attachment_count = pass->attachment_count;
    framebuffer->width = pRenderingInfo->renderArea.offset.x +
       pRenderingInfo->renderArea.extent.width;
@@ -4439,6 +4501,7 @@ tu_setup_dynamic_framebuffer(struct tu_cmd_buffer *cmd_buffer,
       pRenderingInfo->renderArea.extent.height;
    framebuffer->layers =
       pRenderingInfo->viewMask != 0 ? 1 : pRenderingInfo->layerCount;
+   framebuffer->subpass_count = pass->subpass_count;
    framebuffer->max_tile_w_constraint = ~0;
    framebuffer->max_tile_h_constraint = ~0;
 
@@ -4452,7 +4515,16 @@ tu_setup_dynamic_framebuffer(struct tu_cmd_buffer *cmd_buffer,
          view->image->max_tile_h_constraint_fdm;
    }
 
-   tu_framebuffer_init_tiling_config(framebuffer, cmd_buffer->device, pass);
+   tu_framebuffer_init_tiling_config(framebuffer, device, pass);
+}
+
+void
+tu_setup_dynamic_framebuffer(struct tu_cmd_buffer *cmd_buffer,
+                             const VkRenderingInfo *pRenderingInfo)
+{
+   tu_init_dynamic_framebuffer(cmd_buffer->device, &cmd_buffer->dynamic_pass,
+                               &cmd_buffer->dynamic_framebuffer,
+                               pRenderingInfo);
 }
 
 VkResult
@@ -4518,6 +4590,74 @@ tu_DestroyFramebuffer(VkDevice _device,
       tu_destroy_memory(device, fb->color_mem);
 
    vk_object_free(&device->vk, pAllocator, fb);
+}
+
+static void
+tu_fill_tile_properties(const struct tu_framebuffer *fb,
+                        VkTilePropertiesQCOM *props)
+{
+   const struct tu_tiling_config *tiling = &fb->tiling[TU_GMEM_LAYOUT_FULL];
+   if (tiling->possible) {
+      props->tileSize = (VkExtent3D) {
+         .width = tiling->tile0.width,
+         .height = tiling->tile0.height,
+         .depth = fb->layers,
+      };
+   } else {
+      props->tileSize = (VkExtent3D) {
+         .width = 0,
+         .height = 0,
+         .depth = fb->layers,
+      };
+   }
+   props->apronSize = (VkExtent2D) { 0, 0 };
+   props->origin = (VkOffset2D) { 0, 0 };
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tu_GetFramebufferTilePropertiesQCOM(VkDevice _device,
+                                    VkFramebuffer _framebuffer,
+                                    uint32_t *pPropertiesCount,
+                                    VkTilePropertiesQCOM *pProperties)
+{
+   VK_FROM_HANDLE(tu_framebuffer, fb, _framebuffer);
+   VK_OUTARRAY_MAKE_TYPED(VkTilePropertiesQCOM, out, pProperties,
+                          pPropertiesCount);
+
+   for (uint32_t i = 0; i < fb->subpass_count; i++) {
+      vk_outarray_append_typed(VkTilePropertiesQCOM, &out, props) {
+         tu_fill_tile_properties(fb, props);
+      }
+   }
+
+   return vk_outarray_status(&out);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tu_GetDynamicRenderingTilePropertiesQCOM(VkDevice _device,
+                                         const VkRenderingInfo *pRenderingInfo,
+                                         VkTilePropertiesQCOM *pProperties)
+{
+   VK_FROM_HANDLE(tu_device, device, _device);
+   struct tu_dynamic_render_pass_storage storage = {};
+   struct tu_framebuffer fb = {};
+
+   tu_init_dynamic_render_pass(device, &storage, pRenderingInfo);
+   tu_init_dynamic_framebuffer(device, &storage.pass, &fb, pRenderingInfo);
+   tu_fill_tile_properties(&fb, pProperties);
+
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tu_GetDeviceFaultInfoEXT(VkDevice _device,
+                         VkDeviceFaultCountsEXT *pFaultCounts,
+                         VkDeviceFaultInfoEXT *pFaultInfo)
+{
+   VK_FROM_HANDLE(tu_device, device, _device);
+   assert(device->instance->knl->device_get_fault_info);
+   return device->instance->knl->device_get_fault_info(device, pFaultCounts,
+                                                       pFaultInfo);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL

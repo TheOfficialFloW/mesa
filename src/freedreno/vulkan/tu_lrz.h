@@ -49,6 +49,10 @@ struct tu_lrz_state
    bool has_lrz_write_with_skipped_color_writes : 1;
 
    bool store : 1;
+   /* True if any draw in the current RP enabled LRZ writes (pre-A650). */
+   bool wrote : 1;
+   /* True if LRZ was patched off at RP end to skip a slow clear (pre-A650). */
+   bool skipped : 1;
 
    enum tu_lrz_direction prev_direction;
 };
@@ -88,7 +92,8 @@ tu_lrz_cb_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs);
 
 template <chip CHIP>
 void
-tu_lrz_tiling_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs);
+tu_lrz_tiling_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+                    bool use_binning);
 
 template <chip CHIP>
 void

@@ -174,4 +174,12 @@ tu_bind_sparse_image(struct tu_device *device, void *submit,
                      struct tu_image *image,
                      const VkSparseImageMemoryBind *bind);
 
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+uint64_t
+tu_android_get_ubwc_usage(const struct tu_physical_device *physical_device,
+                          VkFormat format,
+                          VkImageCreateFlags create_flags,
+                          VkImageUsageFlags image_usage);
+#endif
+
 #endif /* TU_IMAGE_H */

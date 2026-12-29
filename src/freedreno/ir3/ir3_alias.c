@@ -225,6 +225,11 @@ struct alias_table_state {
 
    /* QCTDD07824087: allocate half registers from full_alloc as well. */
    bool share_half_full_alloc;
+
+   /* Disallow reusing any of an alias group's own source GPRs when emitting
+    * alias.tex instructions for that group.
+    */
+   bool no_gpr_reuse;
 };
 
 static void
@@ -339,7 +344,7 @@ find_free_alias_regs(const reg_bitset *alloc_regs, unsigned num_aliases)
    }
 
    return find_free_alias_regs_in_range(alloc_regs, num_aliases, 0,
-                                        FIRST_ALIAS_REG);
+                                        GPR_REG_SIZE);
 }
 
 struct reg_alloc_info {
@@ -446,9 +451,31 @@ alloc_alias(struct alias_table_state *state, struct ir3_instruction *instr,
       }
    }
 
+   /* When partial reuse is disallowed, allocate a fresh alias range disjoint
+    * from this group's source GPRs whenever any alias.tex instruction would be
+    * emitted. Groups whose sources are already fully consecutive emit no
+    * alias.tex instructions and stay in place.
+    */
+   bool avoid_used_regs =
+      state->no_gpr_reuse && best_num_reused < num_aliases;
+   if (avoid_used_regs) {
+      best_reg = INVALID_REG;
+      best_num_reused = 0;
+   }
+
    if (best_reg == INVALID_REG) {
       /* No reuse possible, just allocate fresh registers. */
-      best_reg = find_free_alias_regs(alloc_regs, num_aliases);
+      if (avoid_used_regs) {
+         reg_bitset blocked_regs;
+         BITSET_COPY(blocked_regs, *alloc_regs);
+         for (unsigned i = 0; i < num_aliases; i++) {
+            if (used_regs[i] != INVALID_REG)
+               BITSET_SET(blocked_regs, used_regs[i]);
+         }
+         best_reg = find_free_alias_regs(&blocked_regs, num_aliases);
+      } else {
+         best_reg = find_free_alias_regs(alloc_regs, num_aliases);
+      }
 
       /* We can use the full GPR space (4 * 48 regs) to allocate aliases which
        * is enough to always find a free range that is large enough. The maximum
@@ -581,9 +608,11 @@ insert_aliases(struct ir3_instruction *instr)
 {
    bool progress = false;
 
+   const struct ir3_compiler *compiler = instr->block->shader->compiler;
    struct alias_table_state state = {
       .share_half_full_alloc =
-         IR3_QUIRK(instr->block->shader->compiler, QCTDD07824087_alias_fp_hp),
+         IR3_QUIRK(compiler, QCTDD07824087_alias_fp_hp),
+      .no_gpr_reuse = compiler->info->props.alias_tex_no_gpr_reuse_quirk,
    };
    struct ir3_cursor cursor = ir3_before_instr(instr);
 

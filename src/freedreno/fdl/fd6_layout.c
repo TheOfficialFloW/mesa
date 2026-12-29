@@ -36,6 +36,18 @@ fdl6_get_ubwc_blockwidth(const struct fdl_layout *layout,
 
    unsigned num_planes = util_format_get_num_planes(layout->format);
 
+   /* P010 uses 32x4 UBWC blocks for Y and 16x4 for UV (standalone UV
+    * X6R10X6G10_UNORM has cpp=4 and falls through to 16x4 below).
+    */
+   if (layout->format == PIPE_FORMAT_X6R10_UNORM ||
+       layout->format == PIPE_FORMAT_X6R10_X6G10X6B10_420_UNORM ||
+       layout->format == PIPE_FORMAT_X6G10_X6B10X6R10_420_UNORM) {
+      *blockwidth = (layout->format == PIPE_FORMAT_X6R10_UNORM ||
+                     layout->plane == 0) ? 32 : 16;
+      *blockheight = 4;
+      return;
+   }
+
    /* special case for r8g8 and UV plane (plane 1) of 2-plane YUV formats */
    if (fdl6_is_r8g8_layout(layout) || (num_planes == 2 && layout->plane == 1)) {
       *blockwidth = 16;
@@ -168,8 +180,9 @@ fdl6_layout_image(struct fdl_layout *layout, const struct fd_dev_info *info,
    if (layout->ubwc && !info->props.has_ubwc_linear_mipmap_fallback)
       layout->tile_all = true;
 
+   /* Keep force_ubwc images tiled even with has_ubwc_linear_mipmap_fallback. */
    if (layout->tile_mode != TILE6_LINEAR &&
-       params->force_disable_linear_fallback) {
+       (params->force_disable_linear_fallback || params->force_ubwc)) {
       layout->tile_all = true;
    }
 

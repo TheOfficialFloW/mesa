@@ -51,24 +51,6 @@ tu_cs_init_ib1(struct tu_cs *cs, struct tu_device *device, enum tu_cs_mode mode,
 }
 
 /**
- * Initialize a command stream as a wrapper to an external buffer.
- */
-void
-tu_cs_init_external(struct tu_cs *cs, struct tu_device *device,
-                    uint32_t *start, uint32_t *end, uint64_t iova,
-                    bool writeable)
-{
-   memset(cs, 0, sizeof(*cs));
-
-   cs->device = device;
-   cs->mode = TU_CS_MODE_EXTERNAL;
-   cs->start = cs->reserved_end = cs->cur = start;
-   cs->end = end;
-   cs->external_iova = iova;
-   cs->writeable = writeable;
-}
-
-/**
  * Initialize a sub-command stream as a wrapper to an externally sub-allocated
  * buffer.
  */
@@ -93,12 +75,15 @@ tu_cs_init_suballoc(struct tu_cs *cs, struct tu_device *device,
 void
 tu_cs_finish(struct tu_cs *cs)
 {
-   for (uint32_t i = 0; i < cs->read_only.bo_count; ++i) {
+   if (cs->mode == TU_CS_MODE_EXTERNAL)
+      return;
+
+   for (uint32_t i = 0; i < cs->read_only.kept_count; ++i) {
       TU_RMV(resource_destroy, cs->device, cs->read_only.bos[i]);
       tu_bo_finish(cs->device, cs->read_only.bos[i]);
    }
 
-   for (uint32_t i = 0; i < cs->read_write.bo_count; ++i) {
+   for (uint32_t i = 0; i < cs->read_write.kept_count; ++i) {
       TU_RMV(resource_destroy, cs->device, cs->read_write.bos[i]);
       tu_bo_finish(cs->device, cs->read_write.bos[i]);
    }
@@ -168,8 +153,26 @@ tu_cs_add_bo(struct tu_cs *cs, uint32_t size)
 
    struct tu_bo_array *bos = cs->writeable ? &cs->read_write : &cs->read_only;
 
+   /* Take a BO kept by tu_cs_reset() if one is large enough. Its contents
+    * are stale, like those of the BO a reset stream starts in.
+    */
+   for (uint32_t i = bos->bo_count; i < bos->kept_count; ++i) {
+      struct tu_bo *kept_bo = bos->bos[i];
+      uint32_t kept_dwords = tu_sanitize_ib_size(kept_bo->size / sizeof(uint32_t));
+      if (kept_dwords < size)
+         continue;
+
+      bos->bos[i] = bos->bos[bos->bo_count];
+      bos->bos[bos->bo_count++] = kept_bo;
+
+      cs->start = cs->cur = cs->reserved_end = static_cast<uint32_t *>(kept_bo->map);
+      cs->end = cs->start + kept_dwords;
+
+      return VK_SUCCESS;
+   }
+
    /* grow cs->bos if needed */
-   if (bos->bo_count == bos->bo_capacity) {
+   if (bos->kept_count == bos->bo_capacity) {
       uint32_t new_capacity = MAX2(4, 2 * bos->bo_capacity);
       struct tu_bo **new_bos = static_cast<struct tu_bo **>(
          realloc(bos->bos, new_capacity * sizeof(struct tu_bo *)));
@@ -183,12 +186,12 @@ tu_cs_add_bo(struct tu_cs *cs, uint32_t size)
    struct tu_bo *new_bo;
 
    VkResult result =
-      tu_bo_init_new(cs->device, NULL, &new_bo, size * sizeof(uint32_t),
-                     static_cast<enum tu_bo_alloc_flags>(COND(!cs->writeable,
-                                                   TU_BO_ALLOC_GPU_READ_ONLY) |
-                                              TU_BO_ALLOC_ALLOW_DUMP |
-                                              COND(cs->ib1, tu_bo_ib1_flags(cs->device))),
-                     cs->name);
+      tu_bo_init_new_cached(cs->device, NULL, &new_bo, size * sizeof(uint32_t),
+                            static_cast<enum tu_bo_alloc_flags>(
+                               COND(!cs->writeable, TU_BO_ALLOC_GPU_READ_ONLY) |
+                               TU_BO_ALLOC_ALLOW_DUMP |
+                               COND(cs->ib1, tu_bo_ib1_flags(cs->device))),
+                            cs->name);
    if (result != VK_SUCCESS) {
       return result;
    }
@@ -201,6 +204,12 @@ tu_cs_add_bo(struct tu_cs *cs, uint32_t size)
 
    TU_RMV(cmd_buffer_bo_create, cs->device, new_bo);
 
+   /* The new BO goes after the ones in use; the kept BO in its place moves
+    * to the end.
+    */
+   if (bos->bo_count < bos->kept_count)
+      bos->bos[bos->kept_count] = bos->bos[bos->bo_count];
+   bos->kept_count++;
    bos->bos[bos->bo_count++] = new_bo;
 
    cs->start = cs->cur = cs->reserved_end = static_cast<uint32_t *>(new_bo->map);
@@ -360,16 +369,21 @@ tu_cs_begin_sub_stream_aligned(struct tu_cs *cs, uint32_t count,
    assert(size);
 
    VkResult result;
-   if (tu_cs_get_space(cs) < count * size) {
+   const uint32_t total = count * size;
+   if (likely(size == 1)) {
+      result = tu_cs_reserve_space(cs, total);
+   } else if (tu_cs_get_space(cs) < total) {
       /* When we have to allocate a new BO, assume that the alignment of the
        * BO is sufficient.
        */
-      result = tu_cs_reserve_space(cs, count * size);
+      result = tu_cs_reserve_space(cs, total);
    } else {
-      result = tu_cs_reserve_space(cs, count * size + (size - tu_cs_get_offset(cs)) % size);
-      cs->start += (size - tu_cs_get_offset(cs)) % size;
+      uint32_t pad = (size - (tu_cs_get_offset(cs) % size)) % size;
+      result = tu_cs_reserve_space(cs, total + pad);
+      if (result == VK_SUCCESS)
+         cs->start += (size - (tu_cs_get_offset(cs) % size)) % size;
    }
-   if (result != VK_SUCCESS) {
+   if (unlikely(result != VK_SUCCESS)) {
       /* Freshly declared, nothing owned yet so safe to zero. */
       memset(sub_cs, 0, sizeof(*sub_cs));
       tu_cs_fail(sub_cs, result);
@@ -377,11 +391,14 @@ tu_cs_begin_sub_stream_aligned(struct tu_cs *cs, uint32_t count,
    }
 
    cs->cur = cs->start;
+   /* Trim any extra alignment padding when reserving total + pad switched to a
+    * fresh BO so sub_cs->reserved_end stays equal to sub_cs->end.
+    */
+   cs->reserved_end = cs->cur + total;
 
    tu_cs_init_external(sub_cs, cs->device, cs->cur, cs->reserved_end,
                        tu_cs_get_cur_iova(cs), cs->writeable);
-   tu_cs_begin(sub_cs);
-   tu_cs_reserve_space(sub_cs, count * size);
+   sub_cs->reserved_end = sub_cs->end;
 
    return VK_SUCCESS;
 }
@@ -412,18 +429,21 @@ tu_cs_alloc(struct tu_cs *cs,
 
    /* TODO: smarter way to deal with alignment? */
 
-   VkResult result = tu_cs_reserve_space(cs, count * size + (size-1));
-   if (result != VK_SUCCESS)
+   VkResult result = tu_cs_reserve_space(cs, count * size + (size - 1));
+   if (unlikely(result != VK_SUCCESS))
       return result;
 
    struct tu_bo *bo = tu_cs_current_bo(cs);
-   size_t offset = align(tu_cs_get_offset(cs), size);
+   uint32_t *bo_map = static_cast<uint32_t *>(bo->map);
+   size_t offset = cs->start - bo_map;
+   if (unlikely(size != 1))
+      offset = align(offset, size);
 
-   memory->map = static_cast<uint32_t *>(bo->map) + offset;
+   memory->map = bo_map + offset;
    memory->iova = bo->iova + offset * sizeof(uint32_t);
    memory->writeable = cs->writeable;
 
-   cs->start = cs->cur = static_cast<uint32_t*>(bo->map) + offset + count * size;
+   cs->start = cs->cur = bo_map + offset + count * size;
 
    return VK_SUCCESS;
 }
@@ -465,12 +485,8 @@ tu_cs_end_sub_stream(struct tu_cs *cs, struct tu_cs *sub_cs)
    return entry;
 }
 
-/**
- * Reserve space from a command stream for \a reserved_size uint32_t values.
- * This never fails when \a cs has mode TU_CS_MODE_EXTERNAL.
- */
 VkResult
-tu_cs_reserve_space(struct tu_cs *cs, uint32_t reserved_size)
+tu_cs_reserve_space_slow(struct tu_cs *cs, uint32_t reserved_size)
 {
    if (unlikely(cs->status != VK_SUCCESS))
       return cs->status;
@@ -542,12 +558,72 @@ tu_cs_reserve_space(struct tu_cs *cs, uint32_t reserved_size)
 }
 
 /**
+ * Make the BOs of one array of \a cs ready for the next recording. \a cur is
+ * where the array's next packet would have gone.
+ *
+ * The last BO the recording used is kept and comes first, since it is the
+ * largest while the stream is still growing. Unless \a release_resources is
+ * set, additional BOs at least as large as next_bo_size are retained (up to
+ * TU_CS_MAX_KEPT_BOS total) so multi-BO recordings can reuse them without
+ * reallocating and faulting pages on every reset.
+ *
+ * After TU_CS_KEPT_BO_RECORDINGS consecutive non-empty recordings below
+ * kept_count, retained BOs above the window's high-water mark are freed.
+ * Empty, failed, or discarded resets are not counted.
+ */
+static void
+tu_cs_reset_bos(struct tu_cs *cs, struct tu_bo_array *bos, uint32_t *cur,
+                bool release_resources, bool count_recording)
+{
+   if (!bos->bo_count)
+      return;
+
+   const bool recorded =
+      count_recording && (bos->bo_count > 1 || cur != static_cast<uint32_t *>(bos->bos[0]->map));
+   uint32_t max_kept = release_resources ? 1 : TU_CS_MAX_KEPT_BOS;
+
+   if (release_resources || (recorded && bos->bo_count >= bos->kept_count)) {
+      bos->unused_recordings = 0;
+      bos->high_water = 0;
+   } else if (recorded) {
+      bos->high_water = MAX2(bos->high_water, bos->bo_count);
+      if (++bos->unused_recordings >= TU_CS_KEPT_BO_RECORDINGS) {
+         max_kept = MIN2(max_kept, bos->high_water);
+         bos->unused_recordings = 0;
+         bos->high_water = 0;
+      }
+   }
+
+   struct tu_bo *last = bos->bos[bos->bo_count - 1];
+   bos->bos[bos->bo_count - 1] = bos->bos[0];
+   bos->bos[0] = last;
+
+   const uint64_t next_size = (uint64_t) cs->next_bo_size * sizeof(uint32_t);
+   uint32_t kept_count = 1;
+   for (uint32_t i = 1; i < bos->kept_count; ++i) {
+      struct tu_bo *bo = bos->bos[i];
+
+      if (kept_count >= max_kept || bo->size < next_size) {
+         TU_RMV(resource_destroy, cs->device, bo);
+         tu_bo_finish(cs->device, bo);
+      } else {
+         bos->bos[kept_count++] = bo;
+      }
+   }
+
+   bos->kept_count = kept_count;
+   bos->bo_count = 1;
+}
+
+/**
  * Reset a command stream to its initial state.  This discards all comand
- * packets in \a cs, but does not necessarily release all resources.
+ * packets in \a cs, and drops extra retained BOs when \a release_resources
+ * is set.
  */
 void
-tu_cs_reset(struct tu_cs *cs)
+tu_cs_reset(struct tu_cs *cs, bool release_resources, bool count_recording)
 {
+   const bool was_ok = cs->status == VK_SUCCESS;
    cs->status = VK_SUCCESS;
 
    if (cs->mode == TU_CS_MODE_EXTERNAL) {
@@ -557,33 +633,20 @@ tu_cs_reset(struct tu_cs *cs)
       return;
    }
 
-   for (uint32_t i = 0; i + 1 < cs->read_only.bo_count; ++i) {
-      TU_RMV(resource_destroy, cs->device, cs->read_only.bos[i]);
-      tu_bo_finish(cs->device, cs->read_only.bos[i]);
-   }
-
-   for (uint32_t i = 0; i + 1 < cs->read_write.bo_count; ++i) {
-      TU_RMV(resource_destroy, cs->device, cs->read_write.bos[i]);
-      tu_bo_finish(cs->device, cs->read_write.bos[i]);
-   }
-
    assert(!cs->writeable);
 
-   if (cs->read_only.bo_count) {
-      cs->read_only.bos[0] = cs->read_only.bos[cs->read_only.bo_count - 1];
-      cs->read_only.bo_count = 1;
+   /* cs->cur is the read-only array's while the stream is not writeable. */
+   tu_cs_reset_bos(cs, &cs->read_only, cs->cur, release_resources, count_recording && was_ok);
+   tu_cs_reset_bos(cs, &cs->read_write, cs->read_write.start, release_resources, count_recording && was_ok);
 
+   if (cs->read_only.bo_count) {
       cs->start = cs->cur = cs->reserved_end = static_cast<uint32_t *>(cs->read_only.bos[0]->map);
       cs->end = cs->start + tu_sanitize_ib_size(cs->read_only.bos[0]->size /
                                                 sizeof(uint32_t));
    }
 
-   if (cs->read_write.bo_count) {
-      cs->read_write.bos[0] = cs->read_write.bos[cs->read_write.bo_count - 1];
-      cs->read_write.bo_count = 1;
-
+   if (cs->read_write.bo_count)
       cs->read_write.start = static_cast<uint32_t *>(cs->read_write.bos[0]->map);
-   }
 
    cs->entry_count = 0;
 }

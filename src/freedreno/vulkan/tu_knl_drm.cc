@@ -130,6 +130,9 @@ void
 msm_submit_add_entries(struct tu_device *device, void *_submit,
                        struct tu_cs_entry *entries, unsigned num_entries)
 {
+   if (!num_entries)
+      return;
+
    struct tu_msm_queue_submit *submit =
       static_cast<struct tu_msm_queue_submit *>(_submit);
 

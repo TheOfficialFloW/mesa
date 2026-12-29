@@ -663,3 +663,364 @@ ir3_cp(struct ir3 *ir, struct ir3_shader_variant *so, bool lower_imm_to_const)
 
    return ctx.progress;
 }
+
+struct cat3_const_count {
+   unsigned num;
+   type_t type;
+   unsigned count;
+};
+
+struct cat3_const_entry {
+   struct ir3_block *block;
+   unsigned num;
+   type_t type;
+   unsigned last_use;
+   struct ir3_instruction *mov;
+};
+
+struct cat3_split_ctx {
+   struct ir3 *ir;
+   const struct ir3_compiler *compiler;
+   struct ir3_block *entry;
+   struct cat3_const_entry hoisted[32];
+   unsigned num_hoisted;
+   bool dom_ready;
+
+   /* Per-block state reset before scanning each main block. */
+   struct ir3_block *block;
+   struct ir3_block *preheader;
+   struct cat3_const_count counts[64];
+   unsigned num_counts;
+   struct cat3_const_entry local[32];
+   unsigned num_local;
+   unsigned instr_idx;
+};
+
+/* Match vector cat3 instructions whose src0 and src2 both read from the
+ * constant file or shared registers (r48+), which share a broadcast port.
+ */
+static bool
+is_cat3_dual_const_candidate(struct ir3_instruction *instr,
+                             const struct ir3_compiler *compiler)
+{
+   const unsigned broadcast_mask = IR3_REG_CONST | IR3_REG_SHARED;
+
+   if (opc_cat(instr->opc) != 3 || instr->srcs_count < 3)
+      return false;
+   if (instr->dsts_count == 0 || is_scalar_alu(instr, compiler))
+      return false;
+
+   switch (instr->opc) {
+   case OPC_WMM:
+   case OPC_WMM_ACCU:
+   case OPC_DP2ACC:
+   case OPC_DP4ACC:
+   case OPC_MAD32_BF16:
+      return false;
+   default:
+      break;
+   }
+
+   return (instr->srcs[0]->flags & broadcast_mask) &&
+          (instr->srcs[2]->flags & broadcast_mask);
+}
+
+static bool
+can_materialize_cat3_const(const struct ir3_register *reg)
+{
+   const unsigned bad_flags =
+      IR3_REG_RELATIV | IR3_REG_ARRAY | IR3_REG_ALIAS | IR3_REG_HI;
+   return (reg->flags & IR3_REG_CONST) && !(reg->flags & bad_flags) &&
+          reg->num != INVALID_CONST_REG && reg_elems(reg) == 1;
+}
+
+static type_t
+cat3_const_mov_type(const struct ir3_instruction *instr,
+                    const struct ir3_register *reg)
+{
+   if (!(reg->flags & IR3_REG_HALF))
+      return TYPE_U32;
+   /* With CONSTANT_DEMOTION_ENABLE, float half-const reads convert f32 to f16
+    * while integer half-const reads take the low 16 bits.
+    */
+   if (is_cat3_float(instr->opc) || instr->opc == OPC_MAD_F16_MUL2 ||
+       instr->opc == OPC_MAD_F16_DIV2)
+      return TYPE_F16;
+   return TYPE_U16;
+}
+
+static void
+bump_const_count(struct cat3_split_ctx *ctx, unsigned num, type_t type)
+{
+   for (unsigned idx = 0; idx < ctx->num_counts; idx++) {
+      if (ctx->counts[idx].num == num && ctx->counts[idx].type == type) {
+         ctx->counts[idx].count++;
+         return;
+      }
+   }
+   if (ctx->num_counts >= ARRAY_SIZE(ctx->counts))
+      return;
+
+   ctx->counts[ctx->num_counts++] = (struct cat3_const_count){
+      .num = num,
+      .type = type,
+      .count = 1,
+   };
+}
+
+static unsigned
+lookup_const_count(const struct cat3_split_ctx *ctx, unsigned num, type_t type)
+{
+   for (unsigned idx = 0; idx < ctx->num_counts; idx++) {
+      if (ctx->counts[idx].num == num && ctx->counts[idx].type == type)
+         return ctx->counts[idx].count;
+   }
+   return 1;
+}
+
+static struct cat3_const_entry *
+find_const_entry(struct cat3_const_entry *entries, unsigned count,
+                 struct ir3_block *block, unsigned num, type_t type,
+                 unsigned cur_idx, unsigned max_dist)
+{
+   for (unsigned idx = 0; idx < count; idx++) {
+      if (entries[idx].block == block && entries[idx].num == num &&
+          entries[idx].type == type &&
+          (max_dist == 0 || cur_idx - entries[idx].last_use <= max_dist)) {
+         return &entries[idx];
+      }
+   }
+   return NULL;
+}
+
+static struct cat3_const_entry *
+lookup_cached_const(struct cat3_split_ctx *ctx, unsigned num, type_t type,
+                    unsigned max_dist)
+{
+   if (ctx->preheader) {
+      struct cat3_const_entry *hit = find_const_entry(
+         ctx->hoisted, ctx->num_hoisted, ctx->preheader, num, type, 0, 0);
+      if (hit)
+         return hit;
+   }
+   return find_const_entry(ctx->local, ctx->num_local, ctx->block, num, type,
+                           ctx->instr_idx, max_dist);
+}
+
+static struct ir3_block *
+find_outer_loop_preheader(struct cat3_split_ctx *ctx, struct ir3_block *block)
+{
+   if (block->loop_depth == 0)
+      return NULL;
+
+   if (!ctx->dom_ready) {
+      ir3_calc_dominance(ctx->ir);
+      ctx->dom_ready = true;
+   }
+
+   struct ir3_block *cand = block->imm_dom;
+   while (cand && cand->loop_depth > 0)
+      cand = cand->imm_dom;
+
+   if (cand && ir3_block_dominates(ctx->entry, cand))
+      return cand;
+   return NULL;
+}
+
+static bool
+can_hoist_const(const struct cat3_split_ctx *ctx, type_t type)
+{
+   /* Cap hoisted constants at 2 full vec4s (16 half-register units) per
+    * preheader to avoid inflating register pressure across loops.
+    */
+   const unsigned max_hoist_half_units = 16;
+
+   if (!ctx->preheader || ctx->num_hoisted >= ARRAY_SIZE(ctx->hoisted))
+      return false;
+
+   unsigned used_units = 0;
+   for (unsigned idx = 0; idx < ctx->num_hoisted; idx++) {
+      if (ctx->hoisted[idx].block == ctx->preheader)
+         used_units += (type_size(ctx->hoisted[idx].type) <= 16) ? 1 : 2;
+   }
+   unsigned need_units = (type_size(type) <= 16) ? 1 : 2;
+   return used_units + need_units <= max_hoist_half_units;
+}
+
+static void
+record_local_const(struct cat3_split_ctx *ctx, struct cat3_const_entry entry)
+{
+   if (ctx->num_local < ARRAY_SIZE(ctx->local)) {
+      ctx->local[ctx->num_local++] = entry;
+      return;
+   }
+
+   /* Replace the least-recently-used slot in the block-local cache. */
+   unsigned oldest = 0;
+   for (unsigned idx = 1; idx < ctx->num_local; idx++) {
+      if (ctx->local[idx].last_use < ctx->local[oldest].last_use)
+         oldest = idx;
+   }
+   ctx->local[oldest] = entry;
+}
+
+static struct ir3_instruction *
+emit_cat3_const_mov(struct cat3_split_ctx *ctx, struct ir3_instruction *instr,
+                    unsigned num, type_t type)
+{
+   if (can_hoist_const(ctx, type)) {
+      assert(ctx->preheader != ctx->block);
+      struct ir3_builder build =
+         ir3_builder_at(ir3_before_terminator(ctx->preheader));
+      struct ir3_instruction *mov = create_uniform_typed(&build, num, type);
+      ctx->hoisted[ctx->num_hoisted++] = (struct cat3_const_entry){
+         .block = ctx->preheader,
+         .num = num,
+         .type = type,
+         .last_use = ctx->instr_idx,
+         .mov = mov,
+      };
+      return mov;
+   }
+
+   struct ir3_builder build = ir3_builder_at(ir3_before_instr(instr));
+   struct ir3_instruction *mov = create_uniform_typed(&build, num, type);
+   record_local_const(ctx, (struct cat3_const_entry){
+                              .block = ctx->block,
+                              .num = num,
+                              .type = type,
+                              .last_use = ctx->instr_idx,
+                              .mov = mov,
+                           });
+   return mov;
+}
+
+static bool
+count_block_cat3_consts(struct cat3_split_ctx *ctx)
+{
+   bool found = false;
+
+   foreach_instr (instr, &ctx->block->instr_list) {
+      if (!is_cat3_dual_const_candidate(instr, ctx->compiler))
+         continue;
+      found = true;
+      for (unsigned slot = 0; slot <= 2; slot += 2) {
+         const struct ir3_register *reg = instr->srcs[slot];
+         if (can_materialize_cat3_const(reg)) {
+            bump_const_count(ctx, reg->num, cat3_const_mov_type(instr, reg));
+         }
+      }
+   }
+
+   return found;
+}
+
+static unsigned
+cat3_ssa_src_flags(const struct ir3_register *src)
+{
+   return (src->flags & (IR3_REG_HALF | IR3_REG_SRC_MODS)) | IR3_REG_SSA;
+}
+
+static bool
+split_cat3_instr(struct cat3_split_ctx *ctx, struct ir3_instruction *instr)
+{
+   /* Bound block-local reuse distance so live ranges stay short. */
+   const unsigned max_dist = (ctx->block->loop_depth > 0) ? 128 : 32;
+   const struct ir3_register *src0 = instr->srcs[0];
+   const struct ir3_register *src2 = instr->srcs[2];
+   bool ok0 = can_materialize_cat3_const(src0);
+   bool ok2 = can_materialize_cat3_const(src2);
+   if (!ok0 && !ok2)
+      return false;
+
+   type_t type0 = ok0 ? cat3_const_mov_type(instr, src0) : TYPE_U32;
+   type_t type2 = ok2 ? cat3_const_mov_type(instr, src2) : TYPE_U32;
+
+   struct cat3_const_entry *hit0 =
+      ok0 ? lookup_cached_const(ctx, src0->num, type0, max_dist) : NULL;
+   struct cat3_const_entry *hit2 =
+      ok2 ? lookup_cached_const(ctx, src2->num, type2, max_dist) : NULL;
+
+   unsigned pick;
+   if (hit0) {
+      pick = 0;
+   } else if (hit2) {
+      pick = 2;
+   } else if (ok0 && !ok2) {
+      pick = 0;
+   } else if (ok2 && !ok0) {
+      pick = 2;
+   } else {
+      unsigned count0 = lookup_const_count(ctx, src0->num, type0);
+      unsigned count2 = lookup_const_count(ctx, src2->num, type2);
+      pick = (count2 >= count0) ? 2 : 0;
+   }
+
+   unsigned new_flags = cat3_ssa_src_flags(instr->srcs[pick]);
+   if (!ir3_valid_flags(instr, pick, new_flags)) {
+      unsigned other = pick ^ 2;
+      bool other_ok = (other == 0) ? ok0 : ok2;
+      if (!other_ok)
+         return false;
+      new_flags = cat3_ssa_src_flags(instr->srcs[other]);
+      if (!ir3_valid_flags(instr, other, new_flags))
+         return false;
+      pick = other;
+   }
+
+   struct ir3_register *src = instr->srcs[pick];
+   type_t type = (pick == 0) ? type0 : type2;
+   struct cat3_const_entry *hit = (pick == 0) ? hit0 : hit2;
+
+   struct ir3_instruction *mov;
+   if (hit) {
+      mov = hit->mov;
+      hit->last_use = ctx->instr_idx;
+   } else {
+      mov = emit_cat3_const_mov(ctx, instr, src->num, type);
+   }
+
+   struct ir3_register *new_src = ir3_reg_clone(ctx->ir, src);
+   new_src->flags = new_flags;
+   new_src->num = INVALID_REG;
+   new_src->def = mov->dsts[0];
+   instr->srcs[pick] = new_src;
+   return true;
+}
+
+/* On GPUs with avoid_cat3_dual_const, a vector cat3 instruction reading both
+ * src0 and src2 from the constant/shared broadcast port runs at reduced
+ * throughput. Materialize the more frequently reused constant into a GPR and
+ * hoist loop-invariant moves to the outermost loop preheader within a small
+ * register budget.
+ */
+bool
+ir3_split_cat3_dual_const(struct ir3 *ir)
+{
+   struct cat3_split_ctx ctx = {
+      .ir = ir,
+      .compiler = ir->compiler,
+      .entry = ir3_after_preamble(ir),
+   };
+   bool progress = false;
+
+   foreach_main_block (block, ir) {
+      ctx.block = block;
+      ctx.num_counts = 0;
+      if (!count_block_cat3_consts(&ctx))
+         continue;
+
+      ctx.preheader = find_outer_loop_preheader(&ctx, block);
+      ctx.num_local = 0;
+      ctx.instr_idx = 0;
+
+      foreach_instr_safe (instr, &block->instr_list) {
+         ctx.instr_idx++;
+         if (!is_cat3_dual_const_candidate(instr, ctx.compiler))
+            continue;
+         progress |= split_cat3_instr(&ctx, instr);
+      }
+   }
+
+   return progress;
+}

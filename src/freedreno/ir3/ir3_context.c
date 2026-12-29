@@ -121,7 +121,10 @@ ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
    /* Enable the texture pre-fetch feature only a4xx onwards.  But
     * only enable it on generations that have been tested:
     */
-   if ((so->type == MESA_SHADER_FRAGMENT) && compiler->info->props.has_fs_tex_prefetch) {
+   if ((so->type == MESA_SHADER_FRAGMENT) &&
+       compiler->info->props.has_fs_tex_prefetch &&
+       !(compiler->info->props.avoid_discard_tex_prefetch &&
+         ctx->s->info.fs.uses_discard)) {
       NIR_PASS(_, ctx->s, ir3_nir_lower_tex_prefetch, &so->prefetch_bary_type);
    }
 

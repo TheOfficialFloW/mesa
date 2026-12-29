@@ -16,35 +16,6 @@
 
 #include "u_gralloc_internal.h"
 
-/* The following defines are selectively copied over from auto-generated
- * AIDL sources which are no longer released as headers in VNDK from api
- * level 35 on.
- * These need to be kept in sync with AIDL sources and additional
- * defines to be added as needed.
- */
-enum cros_gralloc0_dataspace {
-   DATASPACE_STANDARD_MASK = 63 << 16,
-   DATASPACE_STANDARD_BT709 = 1 << 16,
-   DATASPACE_STANDARD_BT601_625 = 2 << 16,
-   DATASPACE_STANDARD_BT601_625_UNADJUSTED = 3 << 16,
-   DATASPACE_STANDARD_BT601_525 = 4 << 16,
-   DATASPACE_STANDARD_BT601_525_UNADJUSTED = 5 << 16,
-   DATASPACE_STANDARD_BT2020 = 6 << 16,
-   DATASPACE_STANDARD_BT2020_CONSTANT_LUMINANCE = 7 << 16,
-   DATASPACE_RANGE_MASK= 7 << 27,
-   DATASPACE_RANGE_FULL = 1 << 27,
-   DATASPACE_RANGE_LIMITED = 2 << 27,
-};
-
-enum cros_gralloc0_chroma_siting {
-   CHROMA_SITING_SITED_NONE = 0,
-   CHROMA_SITING_SITED_UNKNOWN = 1,
-   CHROMA_SITING_SITED_INTERSTITIAL = 2,
-   CHROMA_SITING_COSITED_HORIZONTAL = 3,
-   CHROMA_SITING_COSITED_VERTICAL = 4,
-   CHROMA_SITING_COSITED_BOTH = 5,
-};
-
 /* More recent CrOS gralloc has a perform op that fills out the struct below
  * with canonical information about the buffer and its modifier, planes,
  * offsets and strides.  If we have this, we can skip straight to
@@ -146,57 +117,8 @@ cros_get_buffer_color_info(struct u_gralloc * gralloc,
       return 0;
    }
 
-   /* default to __DRI_YUV_COLOR_SPACE_ITU_REC601 */
-   int32_t standard = color_info.dataspace & DATASPACE_STANDARD_MASK;
-   switch (standard) {
-   case DATASPACE_STANDARD_BT709:
-      out->yuv_color_space = __DRI_YUV_COLOR_SPACE_ITU_REC709;
-      break;
-   case DATASPACE_STANDARD_BT2020:
-   case DATASPACE_STANDARD_BT2020_CONSTANT_LUMINANCE:
-      out->yuv_color_space = __DRI_YUV_COLOR_SPACE_ITU_REC2020;
-      break;
-   case DATASPACE_STANDARD_BT601_625:
-   case DATASPACE_STANDARD_BT601_625_UNADJUSTED:
-   case DATASPACE_STANDARD_BT601_525:
-   case DATASPACE_STANDARD_BT601_525_UNADJUSTED:
-   default:
-      out->yuv_color_space = __DRI_YUV_COLOR_SPACE_ITU_REC601;
-      break;
-   }
-
-   /* default to __DRI_YUV_NARROW_RANGE */
-   int32_t range = color_info.dataspace & DATASPACE_RANGE_MASK;
-   switch (range) {
-   case DATASPACE_RANGE_FULL:
-      out->sample_range = __DRI_YUV_FULL_RANGE;
-      break;
-   case DATASPACE_RANGE_LIMITED:
-   default:
-      out->sample_range = __DRI_YUV_NARROW_RANGE;
-      break;
-   }
-
-   /* default to __DRI_YUV_CHROMA_SITING_0_5 */
-   switch (color_info.chroma_siting) {
-   case CHROMA_SITING_COSITED_HORIZONTAL:
-      out->horizontal_siting = __DRI_YUV_CHROMA_SITING_0;
-      out->vertical_siting = __DRI_YUV_CHROMA_SITING_0_5;
-      break;
-   case CHROMA_SITING_COSITED_VERTICAL:
-      out->horizontal_siting = __DRI_YUV_CHROMA_SITING_0_5;
-      out->vertical_siting = __DRI_YUV_CHROMA_SITING_0;
-      break;
-   case CHROMA_SITING_COSITED_BOTH:
-      out->horizontal_siting = __DRI_YUV_CHROMA_SITING_0;
-      out->vertical_siting = __DRI_YUV_CHROMA_SITING_0;
-      break;
-   case CHROMA_SITING_SITED_INTERSTITIAL:
-   default:
-      out->horizontal_siting = __DRI_YUV_CHROMA_SITING_0_5;
-      out->vertical_siting = __DRI_YUV_CHROMA_SITING_0_5;
-      break;
-   }
+   u_gralloc_fill_color_info((uint32_t)color_info.dataspace,
+                             color_info.chroma_siting, out);
 
    return 0;
 }

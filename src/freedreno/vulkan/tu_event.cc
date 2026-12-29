@@ -148,6 +148,8 @@ tu_CmdWaitEvents2(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
    struct tu_cs *cs = cmd->state.pass ? &cmd->draw_cs : &cmd->cs;
+   if (cmd->state.pass)
+      cmd->state.rp.disable_ib2_skipping = true;
 
    for (uint32_t i = 0; i < eventCount; i++) {
       VK_FROM_HANDLE(tu_event, event, pEvents[i]);
@@ -156,7 +158,7 @@ tu_CmdWaitEvents2(VkCommandBuffer commandBuffer,
        * stages, make BV also wait for the event.
        */
       bool wait_bv = false;
-      if (CHIP >= A7XX) {
+      if (CHIP >= A7XX && cmd->device->physical_device->info->props.has_bv) {
          VkPipelineStageFlags2 dst_stage_mask =
             vk_collect_dependency_info_dst_stages(&pDependencyInfos[i]);
          enum tu_stage dst_stage = vk2tu_dst_stage(cmd->device, dst_stage_mask);

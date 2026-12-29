@@ -18,6 +18,10 @@
 #include "tu_device.h"
 #include "tu_image.h"
 
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 29
+#include <vndk/hardware_buffer.h>
+#endif
+
 static bool
 tu6_format_vtx_supported(enum pipe_format format)
 {
@@ -162,6 +166,12 @@ tu_physical_device_get_format_properties(
       goto end;
    }
 
+   /* P010 uses A7XX A2D raw copy or A6XX R16_UINT/R32_UINT plane copies. */
+   if (vk_format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 &&
+       physical_device->info->chip < 6) {
+      goto end;
+   }
+
    /* We never have to spill to memory for MSRTSS. */
    if (msrtss_out)
       msrtss_out->optimal = true;
@@ -212,14 +222,12 @@ tu_physical_device_get_format_properties(
             optimal |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_CUBIC_BIT_EXT;
       }
 
-      /* We sample on the CPU so we can technically support anything as long
-       * as it's floating point, but this restricts it to "reasonable" formats
-       * to use, which means two channels and not something weird like
-       * luminance-alpha.
+      /* We sample on the CPU via util_format_unpack_rgba, so support the
+       * mandatory R8G8_UNORM format in addition to two-channel float formats
+       * (excluding unusual layouts like luminance-alpha).
        */
-      if (vk_format_is_float(vk_format) && desc->nr_channels == 2 &&
-          desc->swizzle[0] == PIPE_SWIZZLE_X &&
-          desc->swizzle[1] == PIPE_SWIZZLE_Y) {
+      if ((vk_format_is_float(vk_format) || vk_format == VK_FORMAT_R8G8_UNORM) && desc->nr_channels == 2 &&
+          desc->swizzle[0] == PIPE_SWIZZLE_X && desc->swizzle[1] == PIPE_SWIZZLE_Y) {
          optimal |= VK_FORMAT_FEATURE_2_FRAGMENT_DENSITY_MAP_BIT_EXT;
       }
    }
@@ -336,13 +344,10 @@ tu_physical_device_get_format_properties(
    if (tu6_pipe2depth(vk_format) != DEPTH6_NONE)
       optimal |= VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT;
 
-   if (!tiling_possible(vk_format) &&
-       /* We don't actually support tiling for this format, but we need to
-        * fake it as it's required by VK_KHR_sampler_ycbcr_conversion.
-        */
-       vk_format != VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM) {
-      optimal = 0;
-   }
+   /* Formats where !tiling_possible() (3-plane 4:2:0 and packed 4:2:2 YCbCr)
+    * keep optimalTilingFeatures advertised and fall back to linear layout in
+    * tu_image_init().
+    */
 
    /* Disable buffer texturing of subsampled (422) and planar YUV textures,
     * as well as for depth/stencil formats. The subsampling requirement comes
@@ -372,8 +377,11 @@ tu_physical_device_get_format_properties(
    if (vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT)
       linear = 0;
 
-   if (vk_format == VK_FORMAT_R8_UINT)
+   if (vk_format == VK_FORMAT_R8_UINT) {
       optimal |= VK_FORMAT_FEATURE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+      if (physical_device->info->props.has_attachment_shading_rate)
+         linear |= VK_FORMAT_FEATURE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+   }
 
    if (vk_acceleration_struct_vtx_format_supported(vk_format))
       buffer |= VK_FORMAT_FEATURE_2_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR;
@@ -796,6 +804,62 @@ tu_get_external_image_format_properties(
    return VK_SUCCESS;
 }
 
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+/* Return the gralloc UBWC usage flag for an AHB image format query when
+ * supported by the active gralloc, or 0 otherwise. Mutable images are allowed
+ * only when every listed view format shares a compatible UBWC layout with the
+ * base format.
+ */
+static uint64_t
+tu_android_ahb_get_ubwc_usage(const struct tu_physical_device *physical_device,
+                              const VkPhysicalDeviceImageFormatInfo2 *base_info,
+                              const VkImageCompressionControlEXT *compression_control,
+                              UNUSED uint64_t base_ahb_usage)
+{
+   if (compression_control && (compression_control->flags & VK_IMAGE_COMPRESSION_DISABLED_EXT))
+      return 0;
+   if (base_info->tiling != VK_IMAGE_TILING_OPTIMAL || (base_info->flags & VK_IMAGE_CREATE_PROTECTED_BIT))
+      return 0;
+
+   if (base_info->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) {
+      const VkImageFormatListCreateInfo *fmt_list =
+         vk_find_struct_const(base_info->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
+      if (!tu6_mutable_format_list_ubwc_compatible(physical_device->info, fmt_list))
+         return 0;
+
+      enum fd6_ubwc_compat_type base_mode = tu6_ubwc_compat_mode(physical_device->info, base_info->format);
+      enum fd6_ubwc_compat_type list_mode = tu6_ubwc_compat_mode(physical_device->info, fmt_list->pViewFormats[0]);
+      if (fmt_list->pViewFormats[0] != base_info->format &&
+          (base_mode == FD6_UBWC_UNKNOWN_COMPAT || base_mode != list_mode))
+         return 0;
+   }
+
+   uint64_t ubwc_usage = tu_android_get_ubwc_usage(physical_device, base_info->format,
+                                                   base_info->flags, base_info->usage);
+   if (!ubwc_usage)
+      return 0;
+
+#if ANDROID_API_LEVEL >= 29
+   /* Android 13 AHardwareBuffer_isSupported rejects vendor private usage bits
+    * (bits 28..31) even when the vendor gralloc supports allocating them.
+    */
+   if (!(ubwc_usage & (0xfull << 28))) {
+      const AHardwareBuffer_Desc desc = {
+         .width = 16,
+         .height = 16,
+         .layers = 1,
+         .format = vk_image_format_to_ahb_format(base_info->format),
+         .usage = base_ahb_usage | ubwc_usage,
+      };
+      if (!AHardwareBuffer_isSupported(&desc))
+         return 0;
+   }
+#endif
+
+   return ubwc_usage;
+}
+#endif
+
 VKAPI_ATTR VkResult VKAPI_CALL
 tu_GetPhysicalDeviceImageFormatProperties2(
    VkPhysicalDevice physicalDevice,
@@ -813,6 +877,9 @@ tu_GetPhysicalDeviceImageFormatProperties2(
    VkSamplerYcbcrConversionImageFormatProperties *ycbcr_props = NULL;
    VkHostImageCopyDevicePerformanceQueryEXT *hic_props = NULL;
    VkImageCompressionPropertiesEXT *compression_props = NULL;
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   VkAndroidHardwareBufferUsageANDROID *ahb_usage_props = NULL;
+#endif
    VkResult result;
 
    result = tu_get_image_format_properties(physical_device,
@@ -865,6 +932,11 @@ tu_GetPhysicalDeviceImageFormatProperties2(
       case VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT:
          compression_props = static_cast<VkImageCompressionPropertiesEXT *>(s);
          break;
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+      case VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_USAGE_ANDROID:
+         ahb_usage_props = static_cast<VkAndroidHardwareBufferUsageANDROID *>(s);
+         break;
+#endif
       default:
          break;
       }
@@ -895,6 +967,17 @@ tu_GetPhysicalDeviceImageFormatProperties2(
          /* AHBs with mipmap usage will ignore this property */
          props->maxMipLevels = 1;
          props->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+         /* Request UBWC allocation when the caller queries AHB usage, including
+          * swapchain allocations routed through VkAndroidHardwareBufferUsageANDROID.
+          */
+         if (ahb_usage_props) {
+            ahb_usage_props->androidHardwareBufferUsage |=
+               tu_android_ahb_get_ubwc_usage(physical_device, base_info, compression_control,
+                                             ahb_usage_props->androidHardwareBufferUsage);
+         }
+#endif
       } else {
          result = tu_get_external_image_format_properties(
             physical_device, base_info, external_info->handleType,

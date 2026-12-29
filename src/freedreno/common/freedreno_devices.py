@@ -285,7 +285,6 @@ a6xx_gen1_low_raw_magic_regs = [
 
 add_gpus([
         GPUId(605), # TODO: Test it, based only on libwrapfake dumps
-        GPUId(610),
     ], A6xxGPUInfo(
         CHIP.A6XX,
         [a6xx_base, a6xx_gen1_low],
@@ -303,6 +302,51 @@ add_gpus([
         ubwc_swizzle = 0x7,
         macrotile_mode = 0,
         raw_magic_regs = a6xx_gen1_low_raw_magic_regs,
+    ))
+
+a610_raw_magic_regs = [
+        [A6XXRegs.REG_A6XX_PC_MODE_CNTL, 0x1f],
+        [A6XXRegs.REG_A6XX_PC_POWER_CNTL, 0],
+        [A6XXRegs.REG_A6XX_VFD_POWER_CNTL, 0],
+        [A6XXRegs.REG_A6XX_TPL1_DBG_ECO_CNTL, 0x00008000],
+        [A6XXRegs.REG_A6XX_GRAS_DBG_ECO_CNTL, 0],
+        [A6XXRegs.REG_A6XX_SP_CHICKEN_BITS, 0x00000400],
+        [A6XXRegs.REG_A6XX_SP_DBG_ECO_CNTL, 0],
+        [A6XXRegs.REG_A6XX_HLSQ_DBG_ECO_CNTL, 0],
+        [A6XXRegs.REG_A6XX_VPC_DBG_ECO_CNTL, 0],
+        [A6XXRegs.REG_A6XX_UCHE_UNKNOWN_0E12, 0x10000001],
+        [A6XXRegs.REG_A6XX_RB_RBP_CNTL,       0x1],
+        [A6XXRegs.REG_A6XX_RB_DBG_ECO_CNTL,   0x04100000],
+    ]
+
+add_gpus([
+        GPUId(610),
+    ], A6xxGPUInfo(
+        CHIP.A6XX,
+        [a6xx_base, a6xx_gen1_low, GPUProps(
+            # A610 has a 32-fiber base wave (THREAD64) and a 64-fiber doubled
+            # wave (THREAD128), with a 48 KiB register file (96 vec4s in
+            # 32-fiber units, 48 vec4s in 64-fiber units).
+            reg_size_vec4 = 96,
+            supports_double_threadsize = True,
+            prefer_double_threadsize = True,
+            avoid_cat3_dual_const = True,
+        )],
+        gmem_size = 128 * 1024 + 4 * 1024,
+        num_ccu = 1,
+        tile_align_w = 32,
+        tile_align_h = 16,
+        tile_max_w = 1024,
+        tile_max_h = 1024,
+        num_vsc_pipes = 16,
+        cs_shared_mem_size = 16 * 1024,
+        wave_granularity = 1,
+        fibers_per_sp = 128 * 16,
+        threadsize_base = 32,
+        highest_bank_bit = 14,
+        ubwc_swizzle = 0x6,
+        macrotile_mode = 2,
+        raw_magic_regs = a610_raw_magic_regs,
     ))
 
 add_gpus([
@@ -838,6 +882,10 @@ a7xx_gen1 = GPUProps(
         max_desc_prefetches_binning_vs = 16,
         enable_tp_ubwc_flag_hint = True,
         reading_shading_rate_requires_smask_quirk = True,
+        non_fs_sam_prefetch_quirk = True,
+        alias_tex_no_gpr_reuse_quirk = True,
+        zpass_done_needs_ccu_clean_depth = True,
+        QCTDD07073560 = True,
         QCTDD07824087 = True,
         QCTDD08049535 = True,
         QCTDD08407086 = True,
@@ -1033,7 +1081,9 @@ a710_raw_magic_regs = [
         [A6XXRegs.REG_A7XX_SP_HLSQ_DBG_ECO_CNTL_1, 0x00000000],
         [A6XXRegs.REG_A7XX_SP_HLSQ_MODE_CNTL, 0x00000000],
 
-        [A6XXRegs.REG_A7XX_SP_UNKNOWN_AB01, 0x00000001],
+        # Match other A7xx tables and the proprietary Vulkan driver; setting
+        # bit 0 clamps FP16 overflow to +/-65504 instead of +/-Inf.
+        [A6XXRegs.REG_A7XX_SP_UNKNOWN_AB01, 0x00000000],
         [A6XXRegs.REG_A7XX_SP_UNKNOWN_AB22, 0x00000000],
         [A6XXRegs.REG_A7XX_SP_UNKNOWN_B310, 0x00000000],
 
@@ -1047,11 +1097,13 @@ a710_raw_magic_regs = [
         [A6XXRegs.REG_A7XX_GRAS_ROTATION_CNTL, 0x00000000],
         [A6XXRegs.REG_A6XX_GRAS_DBG_ECO_CNTL,  0x00000800],
 
+        [A6XXRegs.REG_A6XX_RB_RBP_CNTL, 0x00000000],
         [A6XXRegs.REG_A7XX_RB_UNKNOWN_8E79, 0x00000000],
         [A6XXRegs.REG_A7XX_RB_LRZ_CNTL2, 0x00000000],
         [A6XXRegs.REG_A7XX_RB_CCU_DBG_ECO_CNTL, 0x00080000],
         [A6XXRegs.REG_A6XX_VPC_DBG_ECO_CNTL, 0x02000000],
         [A6XXRegs.REG_A6XX_UCHE_UNKNOWN_0E12, 0x03200000],
+        [A6XXRegs.REG_A6XX_RB_DBG_ECO_CNTL, 0x00000000],
     ]
 
 a720_raw_magic_regs = [
@@ -1106,7 +1158,20 @@ add_gpus([
         GPUId(chip_id=0xffff07010000, name="FD710"), # Default no-speedbin fallback
     ], A6xxGPUInfo(
         CHIP.A7XX,
-        [a7xx_base, a7xx_gen1, GPUProps(has_bv = False)],
+        [a7xx_base, a7xx_gen1, GPUProps(
+            has_bv = False,
+            # The FD710 blob doesn't have this hint set. Match it for better
+            # compatibility by default.
+            enable_tp_ubwc_flag_hint = False,
+            # FD710 still requires ij_linear_pixel for FragFace and
+            # FragCoord.zw, but not for FragCoord.xy alone.
+            has_implicit_fragcoord_xy_ij_linear = True,
+            avoid_cat3_dual_const = True,
+            prefer_double_threadsize = True,
+            avoid_discard_tex_prefetch = True,
+            # The FD710 blob does not emit CCU_CLEAN_DEPTH after ZPASS_DONE.
+            zpass_done_needs_ccu_clean_depth = False,
+        )],
         gmem_size = 512 * 1024,
         num_ccu = 1,
         tile_align_w = 32,

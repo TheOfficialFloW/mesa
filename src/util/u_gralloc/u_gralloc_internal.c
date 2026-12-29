@@ -207,3 +207,87 @@ bufferinfo_from_ycbcr(const struct android_ycbcr *ycbcr,
 
    return 0;
 }
+
+/* Selectively copied from AIDL android.hardware.graphics.common Dataspace and
+ * ChromaSiting, which are not released as VNDK headers from API level 35 on
+ * and are unavailable in NDK stub builds.
+ */
+enum u_gralloc_dataspace {
+   DATASPACE_STANDARD_MASK = 63u << 16,
+   DATASPACE_STANDARD_BT709 = 1u << 16,
+   DATASPACE_STANDARD_BT601_625 = 2u << 16,
+   DATASPACE_STANDARD_BT601_625_UNADJUSTED = 3u << 16,
+   DATASPACE_STANDARD_BT601_525 = 4u << 16,
+   DATASPACE_STANDARD_BT601_525_UNADJUSTED = 5u << 16,
+   DATASPACE_STANDARD_BT2020 = 6u << 16,
+   DATASPACE_STANDARD_BT2020_CONSTANT_LUMINANCE = 7u << 16,
+   DATASPACE_RANGE_MASK = 7u << 27,
+   DATASPACE_RANGE_FULL = 1u << 27,
+   DATASPACE_RANGE_LIMITED = 2u << 27,
+};
+
+enum u_gralloc_chroma_siting {
+   CHROMA_SITING_NONE = 0,
+   CHROMA_SITING_UNKNOWN = 1,
+   CHROMA_SITING_INTERSTITIAL = 2,
+   CHROMA_SITING_COSITED_HORIZONTAL = 3,
+   CHROMA_SITING_COSITED_VERTICAL = 4,
+   CHROMA_SITING_COSITED_BOTH = 5,
+};
+
+/* Translate AIDL Dataspace and standard ChromaSiting values into DRI color
+ * info, defaulting to BT.601, narrow range, and 0.5 chroma siting when
+ * unknown or unspecified (0).
+ */
+void
+u_gralloc_fill_color_info(uint32_t dataspace,
+                          int64_t chroma_siting,
+                          struct u_gralloc_buffer_color_info *out)
+{
+   switch (dataspace & DATASPACE_STANDARD_MASK) {
+   case DATASPACE_STANDARD_BT709:
+      out->yuv_color_space = __DRI_YUV_COLOR_SPACE_ITU_REC709;
+      break;
+   case DATASPACE_STANDARD_BT2020:
+   case DATASPACE_STANDARD_BT2020_CONSTANT_LUMINANCE:
+      out->yuv_color_space = __DRI_YUV_COLOR_SPACE_ITU_REC2020;
+      break;
+   case DATASPACE_STANDARD_BT601_625:
+   case DATASPACE_STANDARD_BT601_625_UNADJUSTED:
+   case DATASPACE_STANDARD_BT601_525:
+   case DATASPACE_STANDARD_BT601_525_UNADJUSTED:
+   default:
+      out->yuv_color_space = __DRI_YUV_COLOR_SPACE_ITU_REC601;
+      break;
+   }
+
+   switch (dataspace & DATASPACE_RANGE_MASK) {
+   case DATASPACE_RANGE_FULL:
+      out->sample_range = __DRI_YUV_FULL_RANGE;
+      break;
+   case DATASPACE_RANGE_LIMITED:
+   default:
+      out->sample_range = __DRI_YUV_NARROW_RANGE;
+      break;
+   }
+
+   switch (chroma_siting) {
+   case CHROMA_SITING_COSITED_HORIZONTAL:
+      out->horizontal_siting = __DRI_YUV_CHROMA_SITING_0;
+      out->vertical_siting = __DRI_YUV_CHROMA_SITING_0_5;
+      break;
+   case CHROMA_SITING_COSITED_VERTICAL:
+      out->horizontal_siting = __DRI_YUV_CHROMA_SITING_0_5;
+      out->vertical_siting = __DRI_YUV_CHROMA_SITING_0;
+      break;
+   case CHROMA_SITING_COSITED_BOTH:
+      out->horizontal_siting = __DRI_YUV_CHROMA_SITING_0;
+      out->vertical_siting = __DRI_YUV_CHROMA_SITING_0;
+      break;
+   case CHROMA_SITING_INTERSTITIAL:
+   default:
+      out->horizontal_siting = __DRI_YUV_CHROMA_SITING_0_5;
+      out->vertical_siting = __DRI_YUV_CHROMA_SITING_0_5;
+      break;
+   }
+}

@@ -25,7 +25,8 @@
  * can change at runtime if TU_DEBUG_FILE is used. Therefore, the value should
  * be cached in a local scope if it needs to be coherent across multiple usages.
  */
-#define TU_DEBUG(name) unlikely(tu_env.debug.load(std::memory_order_acquire) & TU_DEBUG_##name)
+#define TU_DEBUG(name) unlikely(tu_env.debug.load(std::memory_order_relaxed) & TU_DEBUG_##name)
+#define TU_DEBUG_ANY(mask) unlikely(tu_env.debug.load(std::memory_order_relaxed) & (mask))
 
 /*
  * Same as TU_DEBUG, but only uses the initial value without any runtime changes

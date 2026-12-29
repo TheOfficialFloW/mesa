@@ -179,6 +179,14 @@ tu_bo_sync_cache(struct tu_device *dev,
                  VkDeviceSize size,
                  enum tu_mem_sync_op op)
 {
+   if (dev->instance->knl->bo_sync_cache) {
+      dev->instance->knl->bo_sync_cache(dev, bo, offset, size, op);
+      return;
+   }
+
+   if (!bo->map)
+      return;
+
    char *start = static_cast<char *>(bo->map) + offset;
 
    size = size == VK_WHOLE_SIZE ? (bo->size - offset) : size;

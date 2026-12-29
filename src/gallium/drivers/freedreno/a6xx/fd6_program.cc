@@ -1183,9 +1183,13 @@ emit_fs_inputs(fd_crb &crb, const struct program_builder *b)
       .varyings = enable_varyings,
    ));
 
+   const struct fd_dev_info *info = b->ctx->screen->info;
+   uint32_t fragcoord_ij_mask =
+      info->props.has_implicit_fragcoord_xy_ij_linear ? WRITEMASK_ZW
+                                                      : WRITEMASK_XYZW;
    bool need_size =
-      !b->ctx->screen->info->props.has_implicit_fragface_fragcoord_ij_linear &&
-      (fs->frag_face || fs->fragcoord_compmask != 0);
+      !info->props.has_implicit_fragface_fragcoord_ij_linear &&
+      (fs->frag_face || (fs->fragcoord_compmask & fragcoord_ij_mask) != 0);
    bool need_size_persamp = false;
    if (VALIDREG(ij_regid[IJ_PERSP_CENTER_RHW])) {
       if (sample_shading)

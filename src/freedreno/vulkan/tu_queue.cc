@@ -9,6 +9,7 @@
 
 #include "tu_queue.h"
 
+#include <errno.h>
 #include <inttypes.h>
 
 #include "vk_util.h"
@@ -80,6 +81,9 @@ submit_add_entries(struct tu_device *dev, void *submit,
                    struct util_dynarray *dump_cmds,
                    struct tu_cs_entry *entries, unsigned num_entries)
 {
+   if (!num_entries)
+      return;
+
    tu_submit_add_entries(dev, submit, entries, num_entries);
    if (FD_RD_DUMP(ENABLE)) {
       util_dynarray_append_array(dump_cmds, struct tu_cs_entry, entries,
@@ -184,7 +188,7 @@ resolve_vis_stream_patchpoints(struct tu_queue *queue,
     * streams and therefore should be avoided.
     */
    uint32_t min_vis_stream_count =
-      (!dev->instance->drirc.perf.allow_concurrent_binning || dev->physical_device->info->chip < 7) ?
+      !tu_device_allows_cb(dev) ?
       1 : MIN2(MAX2(rp_count, 1), TU_MAX_VIS_STREAMS);
    uint32_t vis_stream_count;
 
@@ -306,6 +310,9 @@ resolve_cb_control_patchpoints(struct tu_queue *queue,
                                struct tu_cmd_buffer **cmd_buffers,
                                uint32_t cmdbuf_count)
 {
+   if (!queue->device->physical_device->info->props.has_bv)
+      return VK_SUCCESS;
+
    bool enable_cb = false;
    for (int32_t i = cmdbuf_count - 1; i >= 0; i--) {
       struct tu_cmd_buffer *cmd = cmd_buffers[i];
@@ -561,6 +568,16 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
    }
 #endif
 
+   queue->kgsl_submit_has_timeline_signal = false;
+   if (vk_submit->_signal_points) {
+      for (uint32_t idx = 0; idx < vk_submit->signal_count; idx++) {
+         if (vk_submit->_signal_points[idx] != NULL) {
+            queue->kgsl_submit_has_timeline_signal = true;
+            break;
+         }
+      }
+   }
+
    result =
       tu_queue_submit(queue, submit, vk_submit->waits, vk_submit->wait_count,
                       vk_submit->signals, vk_submit->signal_count,
@@ -657,7 +674,9 @@ tu_queue_init(struct tu_device *device,
    int ret = tu_drm_submitqueue_new(device, queue);
    if (ret) {
       vk_queue_finish(&queue->vk);
-      return vk_startup_errorf(device->instance, VK_ERROR_INITIALIZATION_FAILED,
+      VkResult result = ret == -ENOMEM ? VK_ERROR_OUT_OF_HOST_MEMORY
+                                       : VK_ERROR_INITIALIZATION_FAILED;
+      return vk_startup_errorf(device->instance, result,
                                "submitqueue create failed");
    }
 

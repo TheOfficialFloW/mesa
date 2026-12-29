@@ -2309,6 +2309,7 @@ bool ir3_shared_fold(struct ir3 *ir);
 /* copy-propagate: */
 bool ir3_cp(struct ir3 *ir, struct ir3_shader_variant *so,
             bool lower_imm_to_const);
+bool ir3_split_cat3_dual_const(struct ir3 *ir);
 
 /* common subexpression elimination: */
 bool ir3_cse(struct ir3 *ir);

@@ -132,7 +132,7 @@ schedule(struct ir3_postsched_ctx *ctx, struct ir3_instruction *instr)
    } else if (has_ss_src(instr)) {
       bd->ss_delay = 0;
    } else if (bd->ss_delay > 0) {
-      bd->ss_delay--;
+      bd->ss_delay -= MIN2(bd->ss_delay, 1 + n->delay);
    }
 
    if (is_sy_producer(instr)) {
@@ -140,7 +140,7 @@ schedule(struct ir3_postsched_ctx *ctx, struct ir3_instruction *instr)
    } else if (has_sy_src(instr)) {
       bd->sy_delay = 0;
    } else if (bd->sy_delay > 0) {
-      bd->sy_delay--;
+      bd->sy_delay -= MIN2(bd->sy_delay, 1 + n->delay);
    }
 }
 
@@ -320,6 +320,30 @@ choose_instr(struct ir3_postsched_ctx *ctx)
       return chosen->instr;
    }
 
+   /* Avoid firing an (sy) wait while a texture sample or prefetch is still in
+    * flight if another ready instruction has a smaller soft delay, such as an
+    * independent sam whose coordinates were just computed.
+    */
+   if (bd->sy_delay > 0) {
+      unsigned best_delay = ~0u;
+      foreach_sched_node (n, &ctx->dag->heads) {
+         if (has_sy_src(n->instr))
+            continue;
+         unsigned d = node_delay_soft(ctx, n);
+         if (d >= bd->sy_delay)
+            continue;
+         if (!chosen || d < best_delay ||
+             (d == best_delay && chosen->max_delay < n->max_delay)) {
+            chosen = n;
+            best_delay = d;
+         }
+      }
+      if (chosen) {
+         di(chosen->instr, "csp: chose (avoid sy)");
+         return chosen->instr;
+      }
+   }
+
    /* Otherwise choose leader with maximum cost:
     */
    foreach_sched_node (n, &ctx->dag->heads) {
@@ -379,10 +403,8 @@ add_dep(struct ir3_postsched_deps_state *state,
         struct ir3_postsched_node *before, struct ir3_postsched_node *after,
         unsigned d)
 {
-   if (!before || !after)
+   if (!before || !after || before == after)
       return;
-
-   assert(before != after);
 
    if (state->direction == F) {
       dag_add_edge_max_data(&before->dag, &after->dag, (uintptr_t)d);
@@ -709,9 +731,8 @@ sched_block(struct ir3_postsched_ctx *ctx, struct ir3_block *block)
                                   get_block_legalize_state);
 
    /* Initialize the ss/sy_delay by taking the maximum from the predecessors.
-    * TODO: disable carrying over tex prefetch delays from the preamble for now
-    * as this seems to negatively affect nop count and stalls. This should be
-    * revisited in the future.
+    * At the block after a preamble, avoid inheriting preamble ALU/load delays
+    * and only carry over FS texture prefetch latency from the start block.
     */
    if (block != ir3_after_preamble(ctx->ir)) {
       for (unsigned i = 0; i < block->predecessors_count; i++) {
@@ -722,6 +743,15 @@ sched_block(struct ir3_postsched_ctx *ctx, struct ir3_block *block)
             bd->sy_delay = MAX2(bd->sy_delay, pred_bd->sy_delay);
             bd->ss_delay = MAX2(bd->ss_delay, pred_bd->ss_delay);
          }
+      }
+   } else if (ir3_has_preamble(ctx->ir)) {
+      /* Carry FS texture prefetch latency from the start block across the
+       * preamble so independent samples in the entry block issue before (sy).
+       */
+      struct ir3_block *start = ir3_start_block(ctx->ir);
+      foreach_instr (instr, &start->instr_list) {
+         if (instr->opc == OPC_META_TEX_PREFETCH)
+            bd->sy_delay = MAX2(bd->sy_delay, soft_sy_delay(instr, ctx->ir));
       }
    }
 

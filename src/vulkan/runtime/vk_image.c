@@ -36,6 +36,7 @@
 #include "vk_physical_device.h"
 #include "vk_render_pass.h"
 #include "vk_util.h"
+#include "vk_ycbcr_conversion.h"
 #include "vulkan/wsi/wsi_common.h"
 
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
@@ -623,11 +624,32 @@ vk_image_view_init(struct vk_device *device,
       }
    }
 
+   VkComponentMapping components = pCreateInfo->components;
+   const VkSamplerYcbcrConversionInfo *ycbcr_info =
+      vk_find_struct_const(pCreateInfo->pNext, SAMPLER_YCBCR_CONVERSION_INFO);
+   const struct vk_ycbcr_conversion *conversion =
+      (ycbcr_info && ycbcr_info->conversion != VK_NULL_HANDLE) ?
+      vk_ycbcr_conversion_from_handle(ycbcr_info->conversion) : NULL;
+   if (conversion && !vk_format_get_ycbcr_info(conversion->state.format)) {
+      /* vk_sampler_state_init() drops conversions for non-YCbCr formats (such
+       * as Android RGB/RGBX external formats), so apply the conversion
+       * component mapping to the view swizzle here.  Per
+       * VUID-VkImageViewCreateInfo-pNext-01970, pCreateInfo->components is
+       * already an identity swizzle.
+       */
+      components = (VkComponentMapping) {
+         .r = conversion->state.mapping[0],
+         .g = conversion->state.mapping[1],
+         .b = conversion->state.mapping[2],
+         .a = conversion->state.mapping[3],
+      };
+   }
+
    image_view->swizzle = (VkComponentMapping) {
-      .r = remap_swizzle(pCreateInfo->components.r, VK_COMPONENT_SWIZZLE_R),
-      .g = remap_swizzle(pCreateInfo->components.g, VK_COMPONENT_SWIZZLE_G),
-      .b = remap_swizzle(pCreateInfo->components.b, VK_COMPONENT_SWIZZLE_B),
-      .a = remap_swizzle(pCreateInfo->components.a, VK_COMPONENT_SWIZZLE_A),
+      .r = remap_swizzle(components.r, VK_COMPONENT_SWIZZLE_R),
+      .g = remap_swizzle(components.g, VK_COMPONENT_SWIZZLE_G),
+      .b = remap_swizzle(components.b, VK_COMPONENT_SWIZZLE_B),
+      .a = remap_swizzle(components.a, VK_COMPONENT_SWIZZLE_A),
    };
 
    assert(range->layerCount > 0);

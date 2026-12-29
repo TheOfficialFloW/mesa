@@ -9,10 +9,13 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <optional>
 #include <string>
 #include <string_view>
 
+#include "util/hash_table.h"
 #include "util/rand_xor.h"
+#include "util/u_atomic.h"
 
 #define XXH_INLINE_ALL
 #include "util/xxhash.h"
@@ -94,7 +97,7 @@ enum class tu_autotune::algorithm : uint8_t {
    PREFER_SYSMEM = 3, /* Always use SYSMEM unless we have strong evidence that GMEM is better. */
    PREFER_GMEM = 4,   /* Always use GMEM unless we have strong evidence that SYSMEM is better. */
 
-   DEFAULT = BANDWIDTH, /* Default algorithm, used if no other is specified. */
+   DEFAULT = PROFILED, /* Default algorithm, used if no other is specified. */
 };
 
 /* Modifier flags, these modify the behavior of the autotuner in a user-defined way. */
@@ -264,61 +267,62 @@ tu_autotune::atomic_config_t::compare_and_store(config_t expected, config_t upda
 tu_autotune::config_t
 tu_autotune::get_env_config()
 {
-   static std::once_flag once;
-   static config_t at_config;
-   std::call_once(once, [&] {
-      algorithm algo = algorithm::DEFAULT;
-      const char *algo_str = os_get_option("TU_AUTOTUNE_ALGO");
-      std::string_view algo_strv;
+   /* Evaluate per device rather than once per process: when Turnip is loaded
+    * system-wide on Android, HWUI creates the first VkDevice before a game or
+    * launcher sets TU_AUTOTUNE_* or creates its own VkInstance with
+    * engine/application-specific drirc overrides.
+    */
+   algorithm algo = algorithm::DEFAULT;
+   const char *algo_str = os_get_option("TU_AUTOTUNE_ALGO");
+   std::string_view algo_strv;
 
-      if (algo_str)
-         algo_strv = algo_str;
-      else if (device->instance->drirc.perf.autotune_algo)
-         algo_strv = device->instance->drirc.perf.autotune_algo;
+   if (algo_str && algo_str[0] != '\0')
+      algo_strv = algo_str;
+   else if (device->instance->drirc.perf.autotune_algo)
+      algo_strv = device->instance->drirc.perf.autotune_algo;
 
-      if (!algo_strv.empty()) {
-         if (algo_strv == "bandwidth") {
-            algo = algorithm::BANDWIDTH;
-         } else if (algo_strv == "profiled") {
-            algo = algorithm::PROFILED;
-         } else if (algo_strv == "profiled_imm") {
-            algo = algorithm::PROFILED_IMM;
-         } else if (algo_strv == "prefer_sysmem") {
-            algo = algorithm::PREFER_SYSMEM;
-         } else if (algo_strv == "prefer_gmem") {
-            algo = algorithm::PREFER_GMEM;
-         } else {
-            mesa_logw("Unknown TU_AUTOTUNE_ALGO '%s', using default", algo_strv.data());
-         }
-
-         if (TU_DEBUG(STARTUP))
-            mesa_logi("TU_AUTOTUNE_ALGO=%u (%s)", static_cast<uint8_t>(algo), algo_strv.data());
+   if (!algo_strv.empty()) {
+      if (algo_strv == "bandwidth") {
+         algo = algorithm::BANDWIDTH;
+      } else if (algo_strv == "profiled") {
+         algo = algorithm::PROFILED;
+      } else if (algo_strv == "profiled_imm") {
+         algo = algorithm::PROFILED_IMM;
+      } else if (algo_strv == "prefer_sysmem") {
+         algo = algorithm::PREFER_SYSMEM;
+      } else if (algo_strv == "prefer_gmem") {
+         algo = algorithm::PREFER_GMEM;
+      } else {
+         mesa_logw("Unknown TU_AUTOTUNE_ALGO '%s', using default", algo_strv.data());
       }
 
-      /* Parse the flags from the environment variable. */
-      const char *flags_env_str = os_get_option("TU_AUTOTUNE_FLAGS");
-      uint32_t mod_flags = 0;
-      if (flags_env_str) {
-         static const struct debug_control tu_at_flags_control[] = {
-            { "big_gmem", static_cast<uint32_t>(mod_flag::BIG_GMEM) },
-            { "tune_small", static_cast<uint32_t>(mod_flag::TUNE_SMALL) },
-            { "preempt_optimize", static_cast<uint32_t>(mod_flag::PREEMPT_OPTIMIZE) },
-            { NULL, 0 }
-         };
+      if (TU_DEBUG(STARTUP))
+         mesa_logi("TU_AUTOTUNE_ALGO=%u (%s)", static_cast<uint8_t>(algo), algo_strv.data());
+   }
 
-         mod_flags = parse_debug_string(flags_env_str, tu_at_flags_control);
-         if (TU_DEBUG(STARTUP))
-            mesa_logi("TU_AUTOTUNE_FLAGS=0x%x (%s)", mod_flags, flags_env_str);
+   /* Parse the flags from the environment variable. */
+   const char *flags_env_str = os_get_option("TU_AUTOTUNE_FLAGS");
+   uint32_t mod_flags = 0;
+   if (flags_env_str) {
+      static const struct debug_control tu_at_flags_control[] = {
+         { "big_gmem", static_cast<uint32_t>(mod_flag::BIG_GMEM) },
+         { "tune_small", static_cast<uint32_t>(mod_flag::TUNE_SMALL) },
+         { "preempt_optimize", static_cast<uint32_t>(mod_flag::PREEMPT_OPTIMIZE) },
+         { NULL, 0 }
+      };
 
-         if ((mod_flags & ~supported_mod_flags) != 0) {
-            mesa_logw("Unsupported TU_AUTOTUNE_FLAGS=0x%x, supported flags: 0x%x", mod_flags, supported_mod_flags);
-            mod_flags &= supported_mod_flags;
-         }
+      mod_flags = parse_debug_string(flags_env_str, tu_at_flags_control);
+      if (TU_DEBUG(STARTUP))
+         mesa_logi("TU_AUTOTUNE_FLAGS=0x%x (%s)", mod_flags, flags_env_str);
+
+      if ((mod_flags & ~supported_mod_flags) != 0) {
+         mesa_logw("Unsupported TU_AUTOTUNE_FLAGS=0x%x, supported flags: 0x%x", mod_flags, supported_mod_flags);
+         mod_flags &= supported_mod_flags;
       }
+   }
 
-      assert(static_cast<uint8_t>(mod_flags) == mod_flags);
-      at_config = config_t(algo, static_cast<uint8_t>(mod_flags));
-   });
+   assert(static_cast<uint8_t>(mod_flags) == mod_flags);
+   config_t at_config(algo, static_cast<uint8_t>(mod_flags));
 
    if (TU_DEBUG(STARTUP))
       mesa_logi("TU_AUTOTUNE: %s", at_config.to_string().c_str());
@@ -354,7 +358,12 @@ tu_autotune::submission_entry::~submission_entry()
 bool
 tu_autotune::submission_entry::is_active() const
 {
-   return fence_cs.device->global_bo_map->autotune_fence < fence;
+   /* 0 is reserved for unused entries so a 2^31 wrap cannot mark them active. */
+   if (fence == 0)
+      return false;
+
+   uint32_t current_fence = p_atomic_read(&fence_cs.device->global_bo_map->autotune_fence);
+   return tu_fence_before(current_fence, fence);
 }
 
 template <chip CHIP>
@@ -451,7 +460,7 @@ struct PACKED tu_autotune::rp_batch_preempt_gpu_data {
    uint64_t aon_delta;
 };
 
-/* A small wrapper around rp_history to provide ref-counting and usage timestamps. */
+/* A small wrapper around rp_history to provide ref-counting. */
 struct tu_autotune::rp_history_handle {
    rp_history *history;
 
@@ -659,10 +668,24 @@ struct tu_autotune::rp_entry {
 
    /** RP/Tile Timestamp Metric **/
 
-   uint64_t get_rp_duration()
+   uint64_t get_rp_start_ts()
    {
       assert(config.test(metric_flag::TS));
       rp_gpu_data &gpu = get_gpu_data();
+      return gpu.ts_binning_start ? gpu.ts_binning_start : gpu.ts_start;
+   }
+
+   std::optional<uint64_t> get_rp_duration()
+   {
+      assert(config.test(metric_flag::TS));
+      rp_gpu_data &gpu = get_gpu_data();
+      if (!gpu.ts_start || gpu.ts_end < gpu.ts_start)
+         return std::nullopt;
+      /* Reject partial or inverted binning timestamps rather than silently
+       * dropping the binning cost from a GMEM sample.
+       */
+      if ((gpu.ts_binning_start == 0) != (gpu.ts_binning_end == 0) || gpu.ts_binning_end < gpu.ts_binning_start)
+         return std::nullopt;
       return (gpu.ts_end - gpu.ts_start) + (gpu.ts_binning_end - gpu.ts_binning_start);
    }
 
@@ -675,17 +698,19 @@ struct tu_autotune::rp_entry {
       uint64_t max_duration = 0;
       for (uint32_t i = 0; i < tile_count; i++) {
          tile_gpu_data &tile = get_tile_gpu_data(i);
-         max_duration = MAX2(max_duration, tile.ts_end - tile.ts_start);
+         uint64_t tile_ticks = (tile.ts_start && tile.ts_end >= tile.ts_start) ? tile.ts_end - tile.ts_start : 0;
+         max_duration = MAX2(max_duration, tile_ticks);
       }
       return max_duration;
    }
 
    void emit_metric_timestamp(struct tu_cs *cs, uint64_t timestamp_iova)
    {
-      tu_cs_emit_pkt7(cs, CP_REG_TO_MEM, 3);
-      tu_cs_emit(cs, CP_REG_TO_MEM_0_REG(TU_CALLX(device, __CP_ALWAYS_ON_COUNTER)({}).reg) | CP_REG_TO_MEM_0_CNT(2) |
-                        CP_REG_TO_MEM_0_IS_64B);
-      tu_cs_emit_qw(cs, timestamp_iova);
+      /* Use a bottom-of-pipe RB_DONE_TS write instead of top-of-pipe
+       * CP_REG_TO_MEM, which under-counts SYSMEM passes because
+       * tu6_sysmem_render_end does not emit a WFI.
+       */
+      TU_CALLX(device, tu_cs_emit_rb_done_timestamp)(cs, timestamp_iova);
    }
 
    /** CS Emission **/
@@ -803,7 +828,7 @@ tu_autotune::rp_entry_batch::rp_entry_batch(struct tu_device *device, bool track
 bool
 tu_autotune::rp_entry_batch::requires_processing() const
 {
-   return !entries.empty() || (preempt_latency.allocated && !all_renderpasses.empty());
+   return !entries.empty() || (preempt_latency.allocated && has_renderpasses);
 }
 
 void
@@ -868,11 +893,11 @@ tu_autotune::rp_key::rp_key(const struct tu_render_pass *pass,
        */
       uint64_t img_id;
       uint32_t view_offset;
-      bool load;
-      bool store;
-      bool load_stencil;
-      bool store_stencil;
+      uint8_t load_store_flags;
+      uint8_t clear_mask;
+      uint16_t pad;
    };
+   static_assert(sizeof(packed_att_properties) == 16);
 
    auto get_hash = [&](uint32_t *data, size_t size) {
       uint32_t *ptr = data;
@@ -886,13 +911,16 @@ tu_autotune::rp_key::rp_key(const struct tu_render_pass *pass,
           */
          assert(cmd->state.attachments[i]->image->id != 0);
 
+         const auto &att = pass->attachments[i];
+         assert((att.clear_mask & ~0xffu) == 0);
+         uint8_t flags =
+            (att.load ? 1u : 0u) | (att.store ? 2u : 0u) | (att.load_stencil ? 4u : 0u) | (att.store_stencil ? 8u : 0u);
          packed_att_properties props = {
             .img_id = cmd->state.attachments[i]->image->id,
             .view_offset = cmd->state.attachments[i]->view.offset,
-            .load = pass->attachments[i].load,
-            .store = pass->attachments[i].store,
-            .load_stencil = pass->attachments[i].load_stencil,
-            .store_stencil = pass->attachments[i].store_stencil,
+            .load_store_flags = flags,
+            .clear_mask = static_cast<uint8_t>(att.clear_mask & 0xffu),
+            .pad = 0,
          };
 
          memcpy(ptr, &props, sizeof(packed_att_properties));
@@ -900,7 +928,22 @@ tu_autotune::rp_key::rp_key(const struct tu_render_pass *pass,
       }
       assert(ptr == data + size);
 
-      return XXH3_64bits(data, size * sizeof(uint32_t));
+      /* Bucket by power-of-two draw count, coarse per-sample bandwidth, LRZ
+       * usability, and single-pipeline identity so distinct passes sharing a
+       * framebuffer across separate command buffers are profiled independently
+       * while staying stable across minor draw-count jitter and multi-pipeline
+       * draw-order changes.
+       */
+      uint32_t draw_count = cmd->state.rp.drawcall_count;
+      uint32_t dc_bucket = draw_count ? util_logbase2(draw_count) : 0;
+      uint32_t avg_bw = draw_count ? (cmd->state.rp.drawcall_bandwidth_per_sample_sum / draw_count) : 0;
+      uint32_t bw_bucket = MIN2(avg_bw / 4, 0xffu);
+      uint64_t seed = (static_cast<uint64_t>(dc_bucket) & 0xffu) | (static_cast<uint64_t>(bw_bucket) << 8) |
+                      (cmd->state.lrz.valid ? (1ull << 16) : 0) | (cmd->state.rp.lrz_write_disabled ? (1ull << 17) : 0);
+      uint64_t single_prog = cmd->state.rp.single_program;
+      if (single_prog && single_prog != UINT64_MAX)
+         seed = XXH3_64bits_withSeed(&single_prog, sizeof(single_prog), seed);
+      return XXH3_64bits_withSeed(data, size * sizeof(uint32_t), seed);
    };
 
    /* We do a manual Boost-style "small vector" optimization here where the stack is used for the vast majority of
@@ -1001,11 +1044,13 @@ template <typename T = double> class adaptive_average {
    {
       double s = slow.get();
       double f = fast.get();
+      if (s <= 0.0)
+         return static_cast<T>(f);
       /* Use fast if it's close to slow (normal variation).
        * Use slow if fast deviates too much (likely a spike).
        */
       double deviation = std::abs(f - s) / s;
-      return (deviation < deviationThreshold) ? f : s + (f - s) * deviationThreshold;
+      return static_cast<T>((deviation < deviationThreshold) ? f : s + (f - s) * deviationThreshold);
    }
 
    void clear() noexcept
@@ -1032,9 +1077,9 @@ struct tu_autotune::rp_history {
    uint32_t duplicates; /* The amount of times we've seen this RP, used for identifying repeated RPs. */
 
    std::atomic<uint32_t> refcount = 0; /* Reference count to prevent deletion when active. */
-   std::atomic<uint64_t> last_use_ts;  /* Last time a reference was dropped, in monotonic nanoseconds. */
+   std::atomic<uint64_t> last_use_ts;  /* Last time the history was looked up, in monotonic nanoseconds. */
 
-   rp_history(uint64_t hash): hash(hash), last_use_ts(os_time_get_nano()), profiled(hash)
+   rp_history(uint64_t hash, uint64_t now_ns): hash(hash), last_use_ts(now_ns), profiled(hash)
    {
    }
 
@@ -1115,12 +1160,47 @@ struct tu_autotune::rp_history {
     private:
       /* Range [0 (GMEM), 100 (SYSMEM)], where 50 means no preference. */
       constexpr static uint32_t PROBABILITY_MAX = 100, PROBABILITY_MID = 50;
-      constexpr static uint32_t PROBABILITY_PREFER_SYSMEM = 80, PROBABILITY_PREFER_GMEM = 20;
+      constexpr static uint32_t FAST_STEP_DELTA = 15, BIG_STEP_DELTA = 25;
+      constexpr static uint32_t FAST_MIN_PROBABILITY = 5, FAST_MAX_PROBABILITY = 95;
+      constexpr static uint32_t SLOW_STEP_DELTA = 1, SLOW_MIN_PROBABILITY = 1, SLOW_MAX_PROBABILITY = 99;
+
+      constexpr static uint32_t MIN_WARMUP_SAMPLES = 3;
+      constexpr static uint32_t MAX_MISSED_PAIRS = 2;
+
+      /* ALWAYSON timestamps tick at a fixed wall-clock rate, so comparing
+       * long-lived per-mode averages across DVFS frequency changes can poison
+       * the decision and lock the slower mode. Pair adjacent opposite-mode
+       * samples executed within PAIR_WINDOW_TICKS on the GPU and track the
+       * symmetric log(sysmem / gmem) ratio so GPU clock shifts cancel out.
+       */
+      constexpr static uint64_t PAIR_WINDOW_TICKS = GPU_TICKS_PER_US * 250'000; /* 250ms */
+      constexpr static double MAX_LOG_RATIO = 2.0;                              /* clamp single-pair outlier to ~7.4x */
+      constexpr static double BIG_DIFF_LOG_RATIO = 0.405;                       /* ~log(1.50) */
+      constexpr static double LOCK_LOG_RATIO = 0.262;                           /* ~log(1.30) */
+      constexpr static uint64_t REPROBE_INTERVAL_NS = 30'000'000'000ULL;        /* 30s */
 
       std::atomic<uint32_t> sysmem_probability = PROBABILITY_MID;
-      bool should_reset = false; /* If true, will reset sysmem_probability before next update. */
-      bool locked = false;       /* If true, the probability will no longer be updated. */
+      std::atomic<bool> in_warmup = true;
+      std::atomic<uint32_t> warmup_seq = 0;
+      std::atomic<bool> locked = false;
+      /* 0 means permanent (PROFILED_IMM); UINT64_MAX means expiry is being claimed. */
+      std::atomic<uint64_t> locked_until_ts = 0;
+      std::atomic<uint32_t> reprobe_seq = 0;
+      std::atomic<bool> reprobe_pending = false;
+      bool should_reset = true;
       uint64_t seed[2] { 0x3bffb83978e24f88, 0x9238d5d56c71cd35 };
+
+      /* Writer-only state updated in rp_history::process(). */
+      bool has_prev = false;
+      bool prev_is_sysmem = false;
+      uint64_t prev_duration = 0;
+      uint64_t prev_ts_start = 0;
+      exponential_average<double> paired_log_ratio { 0.35 }; /* > 0 favors GMEM, < 0 favors SYSMEM. */
+      uint32_t pair_count = 0;
+      uint32_t missed_pairs = 0;
+      uint32_t consec_lock_wins = 0;
+      bool consec_lock_sysmem = false;
+      uint32_t reprobe_wait_samples = 0;
 
       bool is_sysmem_winning = false;
       uint64_t winning_since_ts = 0;
@@ -1131,105 +1211,264 @@ struct tu_autotune::rp_history {
          seed[1] = hash;
       }
 
-      void update(rp_history &history, bool immediate)
+      bool check_locked(uint64_t now)
       {
-         if (locked)
+         if (!locked.load(std::memory_order_acquire))
+            return false;
+
+         uint64_t until = locked_until_ts.load(std::memory_order_relaxed);
+         if (until == 0 || now < until)
+            return true;
+         if (until == UINT64_MAX)
+            return locked.load(std::memory_order_acquire);
+
+         /* Periodically run one paired re-probe (winner baseline, then loser)
+          * so a lock taken in a menu or earlier scene cannot permanently pin
+          * a suboptimal mode during gameplay. Claim expiry via locked_until_ts
+          * while locked remains true so update() cannot observe
+          * half-initialized re-probe state.
+          */
+         if (locked_until_ts.compare_exchange_strong(until, UINT64_MAX, std::memory_order_acq_rel)) {
+            uint32_t prob = sysmem_probability.load(std::memory_order_relaxed);
+            sysmem_probability.store(prob >= PROBABILITY_MID ? SLOW_MAX_PROBABILITY : SLOW_MIN_PROBABILITY,
+                                     std::memory_order_relaxed);
+            reprobe_pending.store(true, std::memory_order_relaxed);
+            reprobe_seq.store(2, std::memory_order_release);
+            locked.store(false, std::memory_order_release);
+            return false;
+         }
+
+         return locked.load(std::memory_order_acquire);
+      }
+
+      void update(rp_history &history, bool is_sysmem, uint64_t duration, uint64_t ts_start, bool immediate,
+                  uint64_t now)
+      {
+         if (locked.load(std::memory_order_acquire))
             return;
+
+         bool got_pair = false;
+         double pair_lr = 0.0;
+         if (has_prev && prev_is_sysmem != is_sysmem && prev_duration > 0 && duration > 0) {
+            uint64_t dt = ts_start >= prev_ts_start ? ts_start - prev_ts_start : prev_ts_start - ts_start;
+            if (dt <= PAIR_WINDOW_TICKS) {
+               uint64_t s_dur = is_sysmem ? duration : prev_duration;
+               uint64_t g_dur = is_sysmem ? prev_duration : duration;
+               pair_lr = std::clamp(std::log(static_cast<double>(s_dur) / static_cast<double>(g_dur)), -MAX_LOG_RATIO,
+                                    MAX_LOG_RATIO);
+               paired_log_ratio.add(pair_lr);
+               pair_count++;
+               missed_pairs = 0;
+               got_pair = true;
+
+               if (std::abs(pair_lr) >= LOCK_LOG_RATIO) {
+                  bool pair_sysmem = pair_lr < 0.0;
+                  if (consec_lock_wins > 0 && consec_lock_sysmem == pair_sysmem) {
+                     consec_lock_wins++;
+                  } else {
+                     consec_lock_sysmem = pair_sysmem;
+                     consec_lock_wins = 1;
+                  }
+               } else {
+                  consec_lock_wins = 0;
+               }
+            } else if (missed_pairs < MAX_MISSED_PAIRS) {
+               missed_pairs++;
+            }
+         }
+
+         if (got_pair) {
+            /* Consume both samples so one spiked sample cannot skew two consecutive pairs. */
+            has_prev = false;
+         } else {
+            has_prev = true;
+            prev_is_sysmem = is_sysmem;
+            prev_duration = duration;
+            prev_ts_start = ts_start;
+         }
 
          auto &sysmem_ema = history.sysmem_rp_average;
          auto &gmem_ema = history.gmem_rp_average;
          uint32_t sysmem_prob = sysmem_probability.load(std::memory_order_relaxed);
+
          if (immediate) {
             /* Try to immediately resolve the probability, this is useful for CI running a single trace of frames where
              * the probabilites aren't expected to change from run to run. This environment also gives us a best case
              * scenario for autotune performance, since we know the optimal decisions.
              */
-
-            if (sysmem_ema.count < 1) {
-               sysmem_prob = PROBABILITY_MAX;
-            } else if (gmem_ema.count < 1) {
-               sysmem_prob = 0;
-            } else {
+            if (sysmem_ema.count >= 1 && gmem_ema.count >= 1) {
                sysmem_prob = gmem_ema.get() < sysmem_ema.get() ? 0 : PROBABILITY_MAX;
-               locked = true;
+               reprobe_seq.store(0, std::memory_order_relaxed);
+               sysmem_probability.store(sysmem_prob, std::memory_order_relaxed);
+               locked_until_ts.store(0, std::memory_order_relaxed);
+               in_warmup.store(false, std::memory_order_release);
+               locked.store(true, std::memory_order_release);
             }
+         } else if (sysmem_ema.count < MIN_WARMUP_SAMPLES || gmem_ema.count < MIN_WARMUP_SAMPLES) {
+            should_reset = true;
          } else {
-            if (sysmem_ema.count < MIN_PROFILE_DURATION_COUNT || gmem_ema.count < MIN_PROFILE_DURATION_COUNT) {
-               /* Not enough data to make a decision, bias towards least used. */
-               sysmem_prob = sysmem_ema.count < gmem_ema.count ? PROBABILITY_PREFER_SYSMEM : PROBABILITY_PREFER_GMEM;
-               should_reset = true;
-            } else {
-               if (should_reset) {
-                  sysmem_prob = PROBABILITY_MID;
-                  should_reset = false;
-               }
+            if (should_reset) {
+               sysmem_prob = PROBABILITY_MID;
+               sysmem_probability.store(sysmem_prob, std::memory_order_relaxed);
+               should_reset = false;
+            }
+            in_warmup.store(false, std::memory_order_release);
 
-               /* Adjust probability based on timing results. */
-               constexpr uint32_t FAST_STEP_DELTA = 5, FAST_MIN_PROBABILITY = 5, FAST_MAX_PROBABILITY = 95;
-               constexpr uint32_t SLOW_STEP_DELTA = 1, SLOW_MIN_PROBABILITY = 1, SLOW_MAX_PROBABILITY = 99;
-
-               uint64_t avg_sysmem = sysmem_ema.get();
-               uint64_t avg_gmem = gmem_ema.get();
-
-               if (avg_gmem < avg_sysmem) {
-                  if (sysmem_prob > FAST_MIN_PROBABILITY && sysmem_prob <= FAST_MAX_PROBABILITY)
-                     sysmem_prob = MAX2(sysmem_prob - FAST_STEP_DELTA, FAST_MIN_PROBABILITY);
-                  else if (sysmem_prob > SLOW_MIN_PROBABILITY)
-                     sysmem_prob = MAX2(sysmem_prob - SLOW_STEP_DELTA, SLOW_MIN_PROBABILITY);
-               } else if (avg_sysmem < avg_gmem) {
-                  if (sysmem_prob >= FAST_MIN_PROBABILITY && sysmem_prob < FAST_MAX_PROBABILITY)
-                     sysmem_prob = MIN2(sysmem_prob + FAST_STEP_DELTA, FAST_MAX_PROBABILITY);
-                  else if (sysmem_prob < SLOW_MAX_PROBABILITY)
-                     sysmem_prob = MIN2(sysmem_prob + SLOW_STEP_DELTA, SLOW_MAX_PROBABILITY);
-               }
-
-               /* If the RP duration exceeds a certain minimum duration threshold (i.e. has a large impact on frametime)
-                * and the percentage difference between the modes is large enough, we lock into the optimal mode. This
-                * avoids performance hazards from switching to an extremely suboptimal mode even if done very rarely.
-                * Note: Due to the potentially huge negative impact of a bad lock, this is a very conservative check.
-                */
-               constexpr uint32_t MIN_LOCK_DURATION_COUNT = 15;
-               constexpr uint64_t MIN_LOCK_THRESHOLD = GPU_TICKS_PER_US * 1'000; /* 1ms */
-               constexpr uint32_t LOCK_PERCENT_DIFF = 30;
-               constexpr uint64_t LOCK_TIME_WINDOW_NS = 30'000'000'000; /* 30s */
-
-               uint64_t now = os_time_get_nano();
-               bool current_sysmem_winning = avg_sysmem < avg_gmem;
-
-               if (winning_since_ts == 0 || current_sysmem_winning != is_sysmem_winning) {
+            if (reprobe_pending.load(std::memory_order_acquire)) {
+               if (got_pair) {
+                  reprobe_pending.store(false, std::memory_order_release);
+                  reprobe_seq.store(0, std::memory_order_relaxed);
+                  reprobe_wait_samples = 0;
+                  bool prev_winner_sysmem = sysmem_prob >= PROBABILITY_MID;
+                  bool still_dominant = prev_winner_sysmem ? (pair_lr <= -LOCK_LOG_RATIO) : (pair_lr >= LOCK_LOG_RATIO);
+                  if (still_dominant) {
+                     sysmem_prob = prev_winner_sysmem ? PROBABILITY_MAX : 0;
+                     sysmem_probability.store(sysmem_prob, std::memory_order_relaxed);
+                     locked_until_ts.store(now + REPROBE_INTERVAL_NS, std::memory_order_relaxed);
+                     locked.store(true, std::memory_order_release);
+                     return;
+                  }
                   winning_since_ts = now;
-                  is_sysmem_winning = current_sysmem_winning;
+                  consec_lock_wins = 0;
+                  if (prev_winner_sysmem ? (pair_lr > 0.0) : (pair_lr < 0.0)) {
+                     paired_log_ratio.clear();
+                     paired_log_ratio.add(pair_lr);
+                     pair_count = 1;
+                     sysmem_prob = PROBABILITY_MID;
+                  }
+               } else if (++reprobe_wait_samples >= 16) {
+                  reprobe_pending.store(false, std::memory_order_release);
+                  reprobe_seq.store(0, std::memory_order_relaxed);
+                  reprobe_wait_samples = 0;
+                  if (missed_pairs > 0)
+                     missed_pairs = MAX_MISSED_PAIRS;
+                  winning_since_ts = now;
+                  consec_lock_wins = 0;
+               } else {
+                  return;
                }
+            }
 
-               bool has_resolved = sysmem_prob == SLOW_MAX_PROBABILITY || sysmem_prob == SLOW_MIN_PROBABILITY;
-               bool enough_samples =
-                  sysmem_ema.count >= MIN_LOCK_DURATION_COUNT && gmem_ema.count >= MIN_LOCK_DURATION_COUNT;
+            /* Fall back to unpaired EMAs when consecutive opposite-mode
+             * samples are farther apart than PAIR_WINDOW_TICKS (e.g. < 4 Hz
+             * passes) so they can still converge and re-lock.
+             */
+            bool can_pair = missed_pairs < MAX_MISSED_PAIRS;
+            bool use_paired = can_pair && pair_count >= 2 && !paired_log_ratio.empty();
+            double log_ratio = use_paired ? paired_log_ratio.get() : 0.0;
+            uint64_t avg_sysmem = sysmem_ema.get();
+            uint64_t avg_gmem = gmem_ema.get();
+
+            bool gmem_faster = use_paired ? (log_ratio > 0.0) : (avg_gmem < avg_sysmem);
+            bool sysmem_faster = use_paired ? (log_ratio < 0.0) : (avg_sysmem < avg_gmem);
+            uint32_t fast_step =
+               (use_paired && std::abs(log_ratio) >= BIG_DIFF_LOG_RATIO) ? BIG_STEP_DELTA : FAST_STEP_DELTA;
+
+            /* Hold at PROBABILITY_MID while waiting for a second pair after a
+             * reset; once paired mode has at least two pairs, step on each
+             * sample so the probability converges instead of stalling waiting
+             * for rare opposite-mode probes.
+             */
+            bool should_step = use_paired || !can_pair || pair_count == 0;
+            if (should_step && gmem_faster) {
+               if (sysmem_prob > FAST_MIN_PROBABILITY && sysmem_prob <= FAST_MAX_PROBABILITY)
+                  sysmem_prob =
+                     sysmem_prob > FAST_MIN_PROBABILITY + fast_step ? sysmem_prob - fast_step : FAST_MIN_PROBABILITY;
+               else if (sysmem_prob > SLOW_MIN_PROBABILITY)
+                  sysmem_prob = MAX2(sysmem_prob - SLOW_STEP_DELTA, SLOW_MIN_PROBABILITY);
+            } else if (should_step && sysmem_faster) {
+               if (sysmem_prob >= FAST_MIN_PROBABILITY && sysmem_prob < FAST_MAX_PROBABILITY)
+                  sysmem_prob = MIN2(sysmem_prob + fast_step, FAST_MAX_PROBABILITY);
+               else if (sysmem_prob < SLOW_MAX_PROBABILITY)
+                  sysmem_prob = MIN2(sysmem_prob + SLOW_STEP_DELTA, SLOW_MAX_PROBABILITY);
+            }
+
+            /* If the RP duration exceeds a minimum threshold and recent paired
+             * probes consistently show a large advantage, lock into the winning
+             * mode to avoid probing overhead and stop emitting timestamps.
+             */
+            constexpr uint32_t MIN_LOCK_DURATION_COUNT = 6;
+            constexpr uint32_t MIN_LOCK_CONSEC_PAIRS = 4;
+            /* Allow settled short render passes (down to 20 us, well above the
+             * 19.2 MHz timestamp granularity) to lock as well so frames with
+             * dozens of small passes stop paying per-pass RB_DONE_TS and
+             * rp_entry overhead; REPROBE_INTERVAL_NS still re-checks them.
+             */
+            constexpr uint64_t MIN_LOCK_THRESHOLD = GPU_TICKS_PER_US * 20; /* 20us */
+            constexpr uint32_t LOCK_PERCENT_DIFF = 30;
+            constexpr uint64_t LOCK_TIME_WINDOW_NS = 10'000'000'000ULL; /* 10s */
+
+            bool current_sysmem_winning = sysmem_faster;
+            if (winning_since_ts == 0 || current_sysmem_winning != is_sysmem_winning) {
+               winning_since_ts = now;
+               is_sysmem_winning = current_sysmem_winning;
+            }
+
+            bool has_resolved = (sysmem_faster && sysmem_prob >= SLOW_MAX_PROBABILITY) ||
+                                (gmem_faster && sysmem_prob <= SLOW_MIN_PROBABILITY);
+            bool enough_samples =
+               sysmem_ema.count >= MIN_LOCK_DURATION_COUNT && gmem_ema.count >= MIN_LOCK_DURATION_COUNT;
+            uint64_t max_dur = MAX2(avg_sysmem, avg_gmem);
+            bool large_diff;
+            if (use_paired) {
+               large_diff = std::abs(log_ratio) >= LOCK_LOG_RATIO && consec_lock_wins >= MIN_LOCK_CONSEC_PAIRS &&
+                            consec_lock_sysmem == current_sysmem_winning;
+            } else {
                uint64_t min_avg = MIN2(avg_sysmem, avg_gmem);
-               uint64_t max_avg = MAX2(avg_sysmem, avg_gmem);
-               uint64_t percent_diff = (100 * (max_avg - min_avg)) / min_avg;
+               uint64_t percent_diff = min_avg ? (100 * (max_dur - min_avg)) / min_avg : 0;
+               large_diff = percent_diff >= LOCK_PERCENT_DIFF;
+            }
 
-               if (has_resolved && enough_samples && max_avg >= MIN_LOCK_THRESHOLD &&
-                   percent_diff >= LOCK_PERCENT_DIFF && (now - winning_since_ts) >= LOCK_TIME_WINDOW_NS) {
-                  if (avg_gmem < avg_sysmem)
-                     sysmem_prob = 0;
-                  else
-                     sysmem_prob = 100;
-                  locked = true;
-               }
+            if (has_resolved && enough_samples && max_dur >= MIN_LOCK_THRESHOLD && large_diff &&
+                (now - winning_since_ts) >= LOCK_TIME_WINDOW_NS) {
+               sysmem_prob = gmem_faster ? 0 : PROBABILITY_MAX;
+               reprobe_seq.store(0, std::memory_order_relaxed);
+               sysmem_probability.store(sysmem_prob, std::memory_order_relaxed);
+               locked_until_ts.store(now + REPROBE_INTERVAL_NS, std::memory_order_relaxed);
+               locked.store(true, std::memory_order_release);
+            } else {
+               sysmem_probability.store(sysmem_prob, std::memory_order_relaxed);
             }
          }
 
-         sysmem_probability.store(sysmem_prob, std::memory_order_relaxed);
-
          at_log_profiled_h("update%s avg_gmem: %" PRIu64 " us (%" PRIu64 " samples) avg_sysmem: %" PRIu64
-                           " us (%" PRIu64 " samples) = sysmem_probability: %" PRIu32 " locked: %u",
+                           " us (%" PRIu64 " samples) pairs: %u lr: %.3f = sysmem_probability: %" PRIu32 " locked: %u",
                            history.hash, immediate ? "-imm" : "", ticks_to_us(gmem_ema.get()), gmem_ema.count,
-                           ticks_to_us(sysmem_ema.get()), sysmem_ema.count, sysmem_prob, locked);
+                           ticks_to_us(sysmem_ema.get()), sysmem_ema.count, pair_count,
+                           paired_log_ratio.empty() ? 0.0 : paired_log_ratio.get(), sysmem_prob,
+                           locked.load(std::memory_order_relaxed));
       }
 
     public:
-      render_mode get_optimal_mode(rp_history &history)
+      render_mode get_optimal_mode(rp_history &history, bool locked_mode)
       {
+         /* A caller that observed locked_mode may have skipped attaching an
+          * rp_entry, so return the locked winner directly without consuming a
+          * re-probe step armed concurrently by another thread.
+          */
+         if (locked_mode) {
+            uint32_t l_sysmem_probability = sysmem_probability.load(std::memory_order_relaxed);
+            return l_sysmem_probability >= PROBABILITY_MID ? render_mode::SYSMEM : render_mode::GMEM;
+         }
+
+         if (in_warmup.load(std::memory_order_acquire)) {
+            uint32_t seq = warmup_seq.fetch_add(1, std::memory_order_relaxed);
+            render_mode mode = (seq & 1) == 0 ? render_mode::SYSMEM : render_mode::GMEM;
+            at_log_profiled_h("warmup #%" PRIu32 ", using %s", history.hash, seq, render_mode_str(mode));
+            return mode;
+         }
+
+         uint32_t rp_seq = reprobe_seq.load(std::memory_order_acquire);
+         while (rp_seq > 0) {
+            if (reprobe_seq.compare_exchange_weak(rp_seq, rp_seq - 1, std::memory_order_acq_rel)) {
+               bool winner_sysmem = sysmem_probability.load(std::memory_order_relaxed) >= PROBABILITY_MID;
+               bool select_sysmem = (rp_seq == 2) ? winner_sysmem : !winner_sysmem;
+               render_mode mode = select_sysmem ? render_mode::SYSMEM : render_mode::GMEM;
+               at_log_profiled_h("reprobe step %" PRIu32 ", using %s", history.hash, rp_seq, render_mode_str(mode));
+               return mode;
+            }
+         }
+
          uint32_t l_sysmem_probability = sysmem_probability.load(std::memory_order_relaxed);
          bool select_sysmem = (rand_xorshift128plus(seed) % PROBABILITY_MAX) < l_sysmem_probability;
          render_mode mode = select_sysmem ? render_mode::SYSMEM : render_mode::GMEM;
@@ -1360,7 +1599,7 @@ struct tu_autotune::rp_history {
       }
    } preempt_optimize;
 
-   void process(rp_entry &entry, tu_autotune &at)
+   void process(rp_entry &entry, tu_autotune &at, uint64_t now)
    {
       /* We use entry config to know what metrics it has, autotune config to know what algorithms are enabled. */
       config_t entry_config = entry.config;
@@ -1369,20 +1608,21 @@ struct tu_autotune::rp_history {
       if (entry_config.test(metric_flag::SAMPLES) && at_config.is_enabled(algorithm::BANDWIDTH))
          bandwidth.update(entry.get_samples_passed());
       if (entry_config.test(metric_flag::TS)) {
-         if (entry.sysmem) {
-            uint64_t rp_duration = entry.get_rp_duration();
+         std::optional<uint64_t> rp_duration = entry.get_rp_duration();
+         if (rp_duration) {
+            if (entry.sysmem)
+               sysmem_rp_average.add(*rp_duration);
+            else
+               gmem_rp_average.add(*rp_duration);
 
-            sysmem_rp_average.add(rp_duration);
-         } else {
-            gmem_rp_average.add(entry.get_rp_duration());
-
-            if (entry_config.test(metric_flag::TS_TILE) && at_config.test(mod_flag::PREEMPT_OPTIMIZE))
-               preempt_optimize.update_gmem(*this, entry.get_max_tile_duration());
+            if (at_config.is_enabled(algorithm::PROFILED) || at_config.is_enabled(algorithm::PROFILED_IMM)) {
+               profiled.update(*this, entry.sysmem, *rp_duration, entry.get_rp_start_ts(),
+                               at_config.is_enabled(algorithm::PROFILED_IMM), now);
+            }
          }
 
-         if (at_config.is_enabled(algorithm::PROFILED) || at_config.is_enabled(algorithm::PROFILED_IMM)) {
-            profiled.update(*this, at_config.is_enabled(algorithm::PROFILED_IMM));
-         }
+         if (!entry.sysmem && entry_config.test(metric_flag::TS_TILE) && at_config.test(mod_flag::PREEMPT_OPTIMIZE))
+            preempt_optimize.update_gmem(*this, entry.get_max_tile_duration());
       }
    }
 };
@@ -1391,8 +1631,6 @@ tu_autotune::rp_history_handle::~rp_history_handle()
 {
    if (!history)
       return;
-
-   history->last_use_ts.store(os_time_get_nano(), std::memory_order_relaxed);
 
    /* Release, so that the reaper can't free the history before the accesses through this handle. */
    ASSERTED uint32_t old_refcount = history->refcount.fetch_sub(1, std::memory_order_release);
@@ -1416,26 +1654,26 @@ tu_autotune::find_rp_history(const rp_key &key)
 }
 
 tu_autotune::rp_history_handle
-tu_autotune::find_or_create_rp_history(const rp_key &key)
+tu_autotune::find_or_create_rp_history(const rp_key &key, uint64_t now)
 {
    rp_history_handle existing = find_rp_history(key);
-   if (existing)
+   if (existing) {
+      existing->last_use_ts.store(now, std::memory_order_relaxed);
       return existing;
+   }
 
    /* If we reach here, we have to create a new history. */
    std::unique_lock lock(rp_mutex);
-   auto it = rp_histories->find(key);
-   if (it != rp_histories->end())
-      return it->second; /* Another thread created the history while we were waiting for the lock. */
-   auto history = rp_histories->emplace(std::make_pair(key, key.hash));
-   return rp_history_handle(history.first->second);
+   auto [it, inserted] = rp_histories->try_emplace(key, key.hash, now);
+   if (!inserted)
+      it->second.last_use_ts.store(now, std::memory_order_relaxed);
+   return rp_history_handle(it->second);
 }
 
 void
-tu_autotune::reap_old_rp_histories()
+tu_autotune::reap_old_rp_histories(uint64_t now)
 {
    constexpr uint64_t REAP_INTERVAL_NS = 10'000'000'000; /* 10s */
-   uint64_t now = os_time_get_nano();
    if (last_reap_ts + REAP_INTERVAL_NS > now)
       return;
    last_reap_ts = now;
@@ -1511,7 +1749,7 @@ tu_autotune::rp_latency_tracker::remove_old_timestamps(uint64_t now)
 }
 
 void
-tu_autotune::cleanup_latency_tracking()
+tu_autotune::cleanup_latency_tracking(uint64_t now)
 {
    constexpr uint64_t CLEANUP_INTERVAL_NS = 10'000'000'000;         /* 10s */
    constexpr uint64_t FORGET_ABOUT_DELAY_AFTER_NS = 20'000'000'000; /* 20s */
@@ -1519,7 +1757,6 @@ tu_autotune::cleanup_latency_tracking()
    if (!active_config.load().test(mod_flag::PREEMPT_OPTIMIZE))
       return;
 
-   uint64_t now = os_time_get_nano();
    if (last_latency_cleanup_ts + CLEANUP_INTERVAL_NS > now)
       return;
    last_latency_cleanup_ts = now;
@@ -1566,9 +1803,12 @@ tu_autotune::get_rp_latency_info(uint64_t rp_hash, bool unmark_sensitive)
 }
 
 void
-tu_autotune::process_entries()
+tu_autotune::process_entries(uint64_t now)
 {
-   uint32_t current_fence = device->global_bo_map->autotune_fence;
+   /* Acquire-load the GPU-written fence so subsequent reads of rp_gpu_data are
+    * ordered after fence completion on weakly-ordered CPUs.
+    */
+   uint32_t current_fence = p_atomic_read(&device->global_bo_map->autotune_fence);
 
    while (!active_batches.empty()) {
       auto &batch = active_batches.front();
@@ -1581,7 +1821,7 @@ tu_autotune::process_entries()
       process_batch_preempt_data(*batch);
 
       for (auto &entry : batch->entries)
-         entry->history->process(*entry, *this);
+         entry->history->process(*entry, *this, now);
 
       batch->mark_inactive();
       active_batches.pop_front();
@@ -1657,9 +1897,12 @@ tu_autotune::on_submit(struct tu_cmd_buffer **cmd_buffers, uint32_t cmd_buffer_c
     * entries. It's also important that any entries are processed here because we always want to ensure that we've
     * processed all entries from prior CBs before we submit any new CBs with the same RP to the GPU.
     */
-   process_entries();
-   cleanup_latency_tracking();
-   reap_old_rp_histories();
+   uint64_t now = os_time_get_nano();
+   coarse_now_ns.store(now, std::memory_order_relaxed);
+
+   process_entries(now);
+   cleanup_latency_tracking(now);
+   reap_old_rp_histories(now);
 
    bool has_results = false;
    for (uint32_t i = 0; i < cmd_buffer_count; i++) {
@@ -1672,7 +1915,9 @@ tu_autotune::on_submit(struct tu_cmd_buffer **cmd_buffers, uint32_t cmd_buffer_c
    if (!has_results)
       return nullptr; /* No results to process, return early. */
 
-   /* Generate a new fence and the CS for it. */
+   /* Generate a new fence and the CS for it, skipping 0 (reserved for unused entries). */
+   if (next_fence == 0)
+      next_fence = 1;
    const uint32_t new_fence = next_fence++;
    auto fence_cs = get_cs_for_fence(new_fence);
    for (uint32_t i = 0; i < cmd_buffer_count; i++) {
@@ -1698,7 +1943,7 @@ tu_autotune::on_submit(struct tu_cmd_buffer **cmd_buffers, uint32_t cmd_buffer_c
 
 tu_autotune::tu_autotune(struct tu_device *device, VkResult &result)
     : device(device), supported_mod_flags(get_supported_mod_flags(device)), active_config(get_env_config()),
-      rp_histories(std::make_unique<rp_histories_t>())
+      rp_histories(std::make_unique<rp_histories_t>()), coarse_now_ns(os_time_get_nano())
 {
    tu_bo_suballocator_init(&suballoc, device, 128 * 1024, TU_BO_ALLOC_INTERNAL_RESOURCE, "autotune_suballoc");
 
@@ -1743,7 +1988,7 @@ tu_autotune::~tu_autotune()
 {
    if (TU_AUTOTUNE_FLUSH_AT_FINISH) {
       while (!active_batches.empty())
-         process_entries();
+         process_entries(os_time_get_nano());
       at_log_base("finished processing all entries");
    }
 
@@ -1760,10 +2005,11 @@ tu_autotune::cmd_buf_ctx::cmd_buf_ctx(struct tu_autotune &autotune): batch(autot
 
 tu_autotune::cmd_buf_ctx::~cmd_buf_ctx()
 {
-   /* This is empty but it causes the implicit destructor to be compiled within this compilation unit with access to
-    * internal structures. Otherwise, we would need to expose the full definition of autotuner internals in the header
-    * file, which is not desirable.
+   /* Defined out of line so the implicit destruction of batch has access to
+    * internal structures without exposing them in the header file.
     */
+   if (rp_instances)
+      _mesa_hash_table_u64_destroy(rp_instances);
 }
 
 bool
@@ -1782,6 +2028,7 @@ void
 tu_autotune::cmd_buf_ctx::reset(struct tu_autotune &autotune)
 {
    batch = autotune.create_batch();
+   _mesa_hash_table_u64_clear(rp_instances);
 }
 
 tu_autotune::rp_entry *
@@ -1806,14 +2053,20 @@ tu_autotune::cmd_buf_ctx::generate_rp_key(const struct tu_render_pass *pass,
     * unique hash for each instance to distinguish them. While this approach doesn't address identical renderpasses
     * across different command buffers, it is good enough in most cases.
     */
-   auto it = this->batch->all_renderpasses.find(key.hash);
-   if (it != this->batch->all_renderpasses.end()) {
-      key = rp_key(key, it->second);
-      if (record_instance)
-         it->second++;
-   } else {
-      if (record_instance)
-         this->batch->all_renderpasses[key.hash] = 1;
+   uint64_t base_hash = key.hash;
+   uint32_t count = 0;
+   if (rp_instances)
+      count = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(_mesa_hash_table_u64_search(rp_instances, base_hash)));
+   if (count > 0)
+      key = rp_key(key, count);
+   if (record_instance) {
+      if (!rp_instances)
+         rp_instances = _mesa_hash_table_u64_create(nullptr);
+      if (rp_instances) {
+         _mesa_hash_table_u64_insert(rp_instances, base_hash,
+                                     reinterpret_cast<void *>(static_cast<uintptr_t>(count + 1)));
+      }
+      this->batch->has_renderpasses = true;
    }
 
    return key;
@@ -1894,6 +2147,38 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
       return forced("Autotuner is disabled", default_mode);
    if (simultaneous_use)
       return forced("VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT", default_mode);
+
+   /* Keep small passes with non-loaded transient or resolved MSAA attachments
+    * in GMEM (unless PREFER_SYSMEM is requested), and still tune small
+    * multi-draw passes with wide GMEM attachments (such as MRT G-buffers) or
+    * large non-loaded render areas.
+    */
+   if (ignore_small_rp && rp_state->drawcall_count > 0) {
+      bool has_transient_msaa = false;
+      bool has_load = false;
+      uint32_t total_gmem_cpp = 0;
+      for (uint32_t i = 0; i < pass->attachment_count; i++) {
+         const auto &att = pass->attachments[i];
+         if (!att.gmem)
+            continue;
+         total_gmem_cpp += att.cpp;
+         if (att.load || att.load_stencil)
+            has_load = true;
+         if (att.samples > VK_SAMPLE_COUNT_1_BIT && (att.will_be_resolved || (!att.store && !att.store_stencil)))
+            has_transient_msaa = true;
+      }
+      if (has_transient_msaa) {
+         if (!has_load && !config.is_enabled(algorithm::PREFER_SYSMEM))
+            return forced("Transient/resolved MSAA", render_mode::GMEM);
+         ignore_small_rp = false;
+      } else if (!has_load && rp_state->drawcall_count >= 2) {
+         const VkExtent2D &extent = cmd_state->render_areas[0].extent;
+         uint64_t area = static_cast<uint64_t>(extent.width) * extent.height;
+         if (total_gmem_cpp >= 12 || area >= 512 * 1024)
+            ignore_small_rp = false;
+      }
+   }
+
    if (ignore_small_rp)
       return forced("Too few draws to tune", default_mode);
 
@@ -1934,7 +2219,8 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
    else
       key = cb_ctx.generate_rp_key(pass, framebuffer, cmd_buffer);
 
-   rp_history_handle history_handle = find_or_create_rp_history(key);
+   uint64_t now = coarse_now_ns.load(std::memory_order_relaxed);
+   rp_history_handle history_handle = find_or_create_rp_history(key, now);
    rp_history &history = *history_handle;
    if (config.test(mod_flag::PREEMPT_OPTIMIZE)) {
       if (!latency_info && !key_opt)
@@ -1955,9 +2241,19 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
          history.preempt_optimize.mark_as_latency_sensitive();
       }
    }
-   *rp_ctx = cb_ctx.attach_rp_entry(device, std::move(history_handle), config, rp_state->drawcall_count);
 
-   if (config.test(mod_flag::PREEMPT_OPTIMIZE) && history.preempt_optimize.is_latency_sensitive()) {
+   bool preempt_forced = config.test(mod_flag::PREEMPT_OPTIMIZE) && history.preempt_optimize.is_latency_sensitive();
+   bool is_profiled = config.is_enabled(algorithm::PROFILED) || config.is_enabled(algorithm::PROFILED_IMM);
+   /* Check lock expiry even when PREEMPT_OPTIMIZE is enabled so profiled RPs
+    * can still re-probe. Only skip creating an rp_entry (and the subsequent
+    * result BO, timestamps, and fence IB1) when per-tile timings are not
+    * needed.
+    */
+   bool profiled_locked = is_profiled && !preempt_forced && !early_return_mode && history.profiled.check_locked(now);
+   if (!profiled_locked || config.test(mod_flag::PREEMPT_OPTIMIZE))
+      *rp_ctx = cb_ctx.attach_rp_entry(device, std::move(history_handle), config, rp_state->drawcall_count);
+
+   if (preempt_forced) {
       /* Try to mitigate the risk of high preemption latency by always using GMEM, which should break up any larger
        * draws into smaller ones with tiling.
        */
@@ -1971,8 +2267,8 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
       return forced(early_return_reason, *early_return_mode);
    }
 
-   if (config.is_enabled(algorithm::PROFILED) || config.is_enabled(algorithm::PROFILED_IMM))
-      return history.profiled.get_optimal_mode(history);
+   if (is_profiled)
+      return history.profiled.get_optimal_mode(history, profiled_locked);
 
    if (config.is_enabled(algorithm::BANDWIDTH))
       return history.bandwidth.get_optimal_mode(history, cmd_state, pass, framebuffer, rp_state);
@@ -2005,6 +2301,7 @@ tu_autotune::get_tile_size_divisor(struct tu_cmd_buffer *cmd_buffer)
       at_log_base_h("no RP history found, using tile_size_divisor=1", key.hash);
       return 1;
    }
+   history->last_use_ts.store(coarse_now_ns.load(std::memory_order_relaxed), std::memory_order_relaxed);
 
    uint32_t tile_size_divisor = history->preempt_optimize.get_tile_size_divisor();
 
