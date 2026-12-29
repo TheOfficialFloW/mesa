@@ -316,6 +316,7 @@ jobs:
         with:
           name: ${{ needs.build.outputs.zip_name }}
           path: ${{ runner.temp }}/release
+          skip-decompress: true
 
       - name: Create or update GitHub release
         run: |
@@ -327,8 +328,14 @@ jobs:
           short_sha="${GITHUB_SHA:0:7}"
 
           if [[ ! -f "${zip_path}" ]]; then
-            echo "[-] Missing downloaded release archive: ${zip_path}" >&2
-            exit 1
+            # Blob storage Content-Disposition may use a hashed filename.
+            mapfile -t downloaded_zips < <(find "${release_dir}" -maxdepth 1 -type f -name '*.zip')
+            if [[ "${#downloaded_zips[@]}" -ne 1 ]]; then
+              echo "[-] Expected 1 downloaded zip in ${release_dir}, found ${#downloaded_zips[@]}" >&2
+              ls -la "${release_dir}" >&2 || true
+              exit 1
+            fi
+            mv "${downloaded_zips[0]}" "${zip_path}"
           fi
 
           actual_sha256="$(sha256sum "${zip_path}" | awk '{ print $1 }')"
