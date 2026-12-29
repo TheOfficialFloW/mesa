@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - bengal
+    tags:
+      - "bengal-*"
   pull_request:
     branches:
       - bengal
@@ -24,6 +26,11 @@ jobs:
   build:
     name: Build Turnip Adreno 610 (Bengal)
     runs-on: ubuntu-24.04
+    outputs:
+      zip_name: ${{ steps.package.outputs.zip_name }}
+      driver_version: ${{ steps.package.outputs.driver_version }}
+      zip_sha256: ${{ steps.package.outputs.zip_sha256 }}
+      so_sha256: ${{ steps.package.outputs.so_sha256 }}
 
     steps:
       - name: Checkout repository
@@ -265,10 +272,19 @@ jobs:
                   raise SystemExit(f"Unexpected zip entries: {archive.namelist()}")
           PY
 
+          zip_sha256="$(sha256sum "${zip_path}" | awk '{ print $1 }')"
+          so_sha256="$(sha256sum "${stripped_so}" | awk '{ print $1 }')"
           echo "[+] Packaged: ${zip_path}"
           ls -lh "${zip_path}" "${stripped_so}"
-          sha256sum "${zip_path}" "${stripped_so}"
-          echo "zip_path=${zip_path}" >> "${GITHUB_OUTPUT}"
+          echo "${zip_sha256}  ${zip_name}"
+          echo "${so_sha256}  ${SONAME}"
+          {
+            echo "zip_path=${zip_path}"
+            echo "zip_name=${zip_name}"
+            echo "driver_version=${driver_version}"
+            echo "zip_sha256=${zip_sha256}"
+            echo "so_sha256=${so_sha256}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Upload Turnip zip artifact
         uses: actions/upload-artifact@v7
@@ -276,3 +292,99 @@ jobs:
           path: ${{ steps.package.outputs.zip_path }}
           archive: false
           if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ZIP_NAME: ${{ needs.build.outputs.zip_name }}
+      DRIVER_VERSION: ${{ needs.build.outputs.driver_version }}
+      ZIP_SHA256: ${{ needs.build.outputs.zip_sha256 }}
+      SO_SHA256: ${{ needs.build.outputs.so_sha256 }}
+
+    steps:
+      - name: Download Turnip zip artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build.outputs.zip_name }}
+          path: ${{ runner.temp }}/release
+
+      - name: Create or update GitHub release
+        run: |
+          set -euo pipefail
+          release_dir="${RUNNER_TEMP}/release"
+          zip_path="${release_dir}/${ZIP_NAME}"
+          sha_path="${zip_path}.sha256"
+          notes_path="${RUNNER_TEMP}/release-notes.md"
+          short_sha="${GITHUB_SHA:0:7}"
+
+          if [[ ! -f "${zip_path}" ]]; then
+            echo "[-] Missing downloaded release archive: ${zip_path}" >&2
+            exit 1
+          fi
+
+          actual_sha256="$(sha256sum "${zip_path}" | awk '{ print $1 }')"
+          if [[ "${actual_sha256}" != "${ZIP_SHA256}" ]]; then
+            echo "[-] SHA-256 mismatch for ${ZIP_NAME}: got ${actual_sha256}, expected ${ZIP_SHA256}" >&2
+            exit 1
+          fi
+          printf '%s  %s\n' "${actual_sha256}" "${ZIP_NAME}" > "${sha_path}"
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            tag="${GITHUB_REF_NAME}"
+            title="Turnip Adreno 610 (Bengal) ${tag}"
+            release_flag="--latest"
+          else
+            tag="bengal-latest"
+            title="Turnip Adreno 610 (Bengal) ${DRIVER_VERSION} (${short_sha})"
+            release_flag="--prerelease"
+          fi
+
+          cat > "${notes_path}" <<EOF
+          Automated Mesa Turnip build for Adreno 610 (Bengal, A6XX, KGSL, Android API ${ANDROID_API}, \`a73-flto\`).
+
+          - **Driver version**: \`${DRIVER_VERSION}\`
+          - **Commit**: \`${GITHUB_SHA}\`
+          - **Archive**: \`${ZIP_NAME}\`
+          - **Archive SHA-256**: \`${actual_sha256}\`
+          - **\`${SONAME}\` SHA-256**: \`${SO_SHA256}\`
+          EOF
+
+          if gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "[*] Updating existing release: ${tag}"
+            if [[ "${tag}" == "bengal-latest" ]]; then
+              gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${tag}" \
+                -f sha="${GITHUB_SHA}" -F force=true >/dev/null
+            fi
+            stale_assets="$(gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" \
+              --json assets --jq '.assets[].name')"
+            while IFS= read -r asset_name; do
+              [[ -n "${asset_name}" ]] || continue
+              if [[ "${asset_name}" != "${ZIP_NAME}" && "${asset_name}" != "${ZIP_NAME}.sha256" ]]; then
+                gh release delete-asset "${tag}" "${asset_name}" \
+                  --repo "${GITHUB_REPOSITORY}" --yes
+              fi
+            done <<< "${stale_assets}"
+            gh release upload "${tag}" "${zip_path}" "${sha_path}" \
+              --repo "${GITHUB_REPOSITORY}" --clobber
+            gh release edit "${tag}" --repo "${GITHUB_REPOSITORY}" \
+              --title "${title}" --notes-file "${notes_path}" \
+              --target "${GITHUB_SHA}" "${release_flag}"
+          else
+            echo "[*] Creating release: ${tag}"
+            gh release create "${tag}" "${zip_path}" "${sha_path}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "${title}" \
+              --notes-file "${notes_path}" \
+              "${release_flag}"
+          fi
+          echo "[+] Published release ${tag} with ${ZIP_NAME} and ${ZIP_NAME}.sha256"
