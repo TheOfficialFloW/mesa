@@ -348,11 +348,9 @@ jobs:
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             tag="${GITHUB_REF_NAME}"
             title="Turnip Adreno 610 (Bengal) ${tag}"
-            release_flag="--latest"
           else
             tag="bengal-latest"
             title="Turnip Adreno 610 (Bengal) ${DRIVER_VERSION} (${short_sha})"
-            release_flag="--prerelease"
           fi
 
           cat > "${notes_path}" <<EOF
@@ -384,7 +382,7 @@ jobs:
               --repo "${GITHUB_REPOSITORY}" --clobber
             gh release edit "${tag}" --repo "${GITHUB_REPOSITORY}" \
               --title "${title}" --notes-file "${notes_path}" \
-              --target "${GITHUB_SHA}" "${release_flag}"
+              --target "${GITHUB_SHA}" --prerelease=false --latest
           else
             echo "[*] Creating release: ${tag}"
             gh release create "${tag}" "${zip_path}" "${sha_path}" \
@@ -392,6 +390,6 @@ jobs:
               --target "${GITHUB_SHA}" \
               --title "${title}" \
               --notes-file "${notes_path}" \
-              "${release_flag}"
+              --latest
           fi
           echo "[+] Published release ${tag} with ${ZIP_NAME} and ${ZIP_NAME}.sha256"
